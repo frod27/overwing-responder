@@ -1,0 +1,10 @@
+{
+  "type": "swarm.connector_quiet",
+  "created_at": "2026-12-08T11:00:00.000Z",
+  "data": {
+    "connector": "okta",
+    "last_delivery_at": "2026-12-07T10:00:00.000Z",
+    "quiet_for_hours": 25,
+    "quiet_after_hours": 24
+  }
+}

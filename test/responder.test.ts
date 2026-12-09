@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadState, saveState, serve, type Serving } from "../src/cli.ts";
-import { commandEnv, drain, keyOf, newMemory, plan, readConfig, reportOrigin, verifySignature, type Config, type Memory } from "../src/responder.ts";
+import { NOTICE_REMEMBER_MS, NOTICE_TYPES, commandEnv, drain, keyOf, newMemory, newNoticeMemory, noticeArgv, noticeStep, plan, readConfig, readWebhook, reportOrigin, verifySignature, type Config, type Memory, type Notice } from "../src/responder.ts";
 
 // Made up, like every other secret in this file.
 const SECRET = "made-up-webhook-secret";
@@ -147,7 +147,7 @@ describe("responder: the config", () => {
 
   it("ships a sample config that is valid, names every field, and answers the sample webhook", async () => {
     const sample = JSON.parse(await readFile(new URL("../sample/config.example.json", import.meta.url), "utf8")) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(sample).sort(), ["allow_private_sources", "command_timeout_seconds", "dry_run", "listen", "max_actions_per_hour", "min_severity", "overwing_url", "pass_env", "protect", "rules", "state_file"]);
+    assert.deepEqual(Object.keys(sample).sort(), ["allow_private_sources", "command_timeout_seconds", "dry_run", "listen", "max_actions_per_hour", "min_severity", "on_notice", "overwing_url", "pass_env", "protect", "rules", "state_file"]);
     const c = readConfig(sample);
     assert.ok(c.ok, c.ok ? "" : c.error);
     assert.ok(c.value.rules.some((r) => r.action === "revoke_identity" && r.detectors?.join() === "decoy_touch"), "a revoke_identity rule limited to decoy_touch");
@@ -1013,5 +1013,324 @@ describe("responder: the command line", () => {
         await exited;
       }
     });
+  });
+});
+
+// ---------------------------------------------------------------- Radar's other webhooks
+
+/** The five notices, each as Radar sends it (src/lib/webhook/deliver.ts, src/lib/swarm/feeds-pure.ts). */
+const NOTICES: Record<(typeof NOTICE_TYPES)[number], Record<string, unknown>> = {
+  "swarm.allowance": { month: "2026-12", used: 8000, allowance: 10000, state: "warning" },
+  "swarm.scan_truncated": { day: "2026-12-08", scanned: 20000, window_minutes: 30 },
+  "swarm.long_look_truncated": { day: "2026-12-08", scanned: 50000, window_hours: 48 },
+  "swarm.connector_quiet": { connector: "okta", last_delivery_at: "2026-12-07T10:00:00.000Z", quiet_for_hours: 25, quiet_after_hours: 66.9 },
+  "swarm.connector_resumed": { connector: "okta", quiet_from: "2026-12-07T10:00:00.000Z", quiet_to: "2026-12-09T10:00:00.000Z", quiet_for_hours: 48, records: 1, accepted: 0, first_delivery_at: "2026-12-08T12:00:00.000Z" },
+};
+const CREATED = "2026-12-08T11:00:00.000Z";
+const notice = (type: string, data: unknown = NOTICES[type as keyof typeof NOTICES], created: unknown = CREATED): Record<string, unknown> => ({ type, created_at: created, data });
+const read = (w: unknown): Notice => {
+  const got = readWebhook(w);
+  assert.equal(got.kind, "notice");
+  if (got.kind !== "notice") throw new Error("unreachable");
+  return got.notice;
+};
+/** Stands in for a real command: writes the arguments it was given to a file as JSON, with no shell anywhere. */
+const record = (file: string, ...args: string[]): string[] => [process.execPath, "-e", "require('fs').appendFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)) + '\\n')", file, ...args];
+
+describe("responder: Radar's notices", () => {
+  it("knows the five, and tells an incident, a notice, a type it does not know and what is no webhook apart", () => {
+    assert.deepEqual([...NOTICE_TYPES], ["swarm.allowance", "swarm.scan_truncated", "swarm.long_look_truncated", "swarm.connector_quiet", "swarm.connector_resumed"]);
+    for (const type of NOTICE_TYPES) assert.deepEqual(readWebhook(notice(type)), { kind: "notice", notice: { type, createdAt: CREATED, fields: NOTICES[type] } }, type);
+    assert.deepEqual([readWebhook(webhook()).kind, readWebhook(webhook({}, { requested: false })).kind, readWebhook({ type: "swarm.incident.updated" }).kind], ["incident", "incident", "incident"]);
+    // A type this version has never heard of is still a webhook: Radar's own later ones, and another product's.
+    for (const type of ["swarm.incident.triaged", "swarm.something_new", "evaluation.completed", "x"]) assert.deepEqual(readWebhook({ type, created_at: CREATED, data: {} }), { kind: "unknown_type", type }, type);
+    // One that is not a plain name is not repeated in the log.
+    for (const type of ["swarm.x\n{\"event\":\"step\"}", "a b", "x".repeat(101), "swarm.\u001b[31m"]) assert.deepEqual(readWebhook({ type, data: {} }), { kind: "unknown_type", type: "(not a plain name)" }, JSON.stringify(type));
+    for (const body of [null, 7, "swarm.allowance", [], [notice("swarm.allowance")], {}, { data: {} }, { type: 7 }, { type: "" }, { type: null, data: NOTICES["swarm.allowance"] }]) assert.deepEqual(readWebhook(body), { kind: "not_a_webhook" }, JSON.stringify(body));
+    // An incident's webhook is planned exactly as before, whatever else the responder now reads.
+    assert.equal(planned(plan(webhook(), config(), newMemory(), Date.now())).steps.length, 3);
+    for (const type of NOTICE_TYPES) assert.deepEqual(plan(notice(type), config(), newMemory(), Date.now()), { ok: false, error: "Not a Radar incident webhook." }, "a notice is never planned");
+  });
+
+  it("keeps of a notice only what can be read whole: fields with a plain name whose value is a number or a short string with no line break", () => {
+    const kept = read(notice("swarm.connector_quiet", {
+      connector: "okta",
+      quiet_for_hours: 25,
+      quiet_after_hours: 66.9,
+      zero: 0,
+      negative: -3,
+      // Left out, each for its own reason.
+      "Upper": "x", "with space": "x", "9starts_with_a_digit": "x", "": "x", ["x".repeat(41)]: "x", "-option": "x", "event": "step", "at": "1999-01-01",
+      long: "x".repeat(201), empty: "", line_break: "a\nb", escape: "a\u001b[2Jb", tab: "a\tb", del: "a\u007fb",
+      list: ["a"], object: { a: 1 }, nothing: null, yes: true, not_a_number: Number.NaN, huge: Number.POSITIVE_INFINITY,
+    }));
+    // A name that is plain is kept even when it is one the log uses itself: the fields are logged under a key of their own.
+    assert.deepEqual(kept.fields, { connector: "okta", quiet_for_hours: 25, quiet_after_hours: 66.9, zero: 0, negative: -3, event: "step", at: "1999-01-01" });
+    assert.deepEqual(read(notice("swarm.allowance", { state: "x".repeat(200) })).fields, { state: "x".repeat(200) });
+    // The first twenty, and no more.
+    assert.equal(Object.keys(read(notice("swarm.allowance", Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`f${i}`, i])))).fields).length, 20);
+    // What is not an object has no fields, and a time that is not a short plain string is not kept.
+    for (const data of [null, "text", 7, ["a"]]) assert.deepEqual(read(notice("swarm.allowance", data)).fields, {}, JSON.stringify(data));
+    assert.deepEqual(read({ type: "swarm.allowance" }), { type: "swarm.allowance", createdAt: null, fields: {} });
+    for (const created of [null, 7, "", "a\nb", "x".repeat(41), { at: 1 }]) assert.equal(read(notice("swarm.allowance", {}, created)).createdAt, null, JSON.stringify(created));
+  });
+
+  it("takes on_notice as a list of arguments or null, and no placeholders", () => {
+    assert.equal(planned(plan(webhook(), config(), newMemory(), Date.now())).steps.length, 3);
+    const c = (on_notice: unknown) => readConfig({ rules: [], on_notice });
+    const off = readConfig({ rules: [] });
+    assert.ok(off.ok && off.value.on_notice === null, "off unless set");
+    const none = c(null);
+    assert.ok(none.ok && none.value.on_notice === null);
+    const set = c(["/usr/local/bin/tell-oncall", "--from", "overwing-radar"]);
+    assert.ok(set.ok);
+    assert.deepEqual(set.value.on_notice, ["/usr/local/bin/tell-oncall", "--from", "overwing-radar"]);
+    for (const bad of ["tell-oncall", "sh -c 'tell-oncall'", [], [""], ["a", 7], ["a", ""], Array.from({ length: 51 }, () => "a"), ["a", "x".repeat(1001)], {}, 7, true]) {
+      const r = c(bad);
+      assert.ok(!r.ok && /on_notice must be a command as a list of 1 to 50 arguments, or null\. It is run as it is, with no shell\./.test(r.error), JSON.stringify(bad));
+    }
+    for (const bad of [["tell", "{target}"], ["{1}"], ["tell", "--type={2}"]]) {
+      const r = c(bad);
+      assert.ok(!r.ok && /on_notice takes no placeholders/.test(r.error), JSON.stringify(bad));
+    }
+    // Braces that are no placeholder are an argument like any other.
+    assert.ok(c(["tell", "{}", "{type}", "{0}"]).ok);
+  });
+
+  it("adds the notice to the command as arguments: its type, when it was made, then each field as name=value, and nothing that can be an option or reach a shell", () => {
+    const c = { on_notice: ["/usr/local/bin/tell-oncall", "--from", "overwing-radar"] };
+    assert.deepEqual(noticeArgv(c, read(notice("swarm.connector_quiet"))), ["/usr/local/bin/tell-oncall", "--from", "overwing-radar", "swarm.connector_quiet", `created_at=${CREATED}`, "connector=okta", "last_delivery_at=2026-12-07T10:00:00.000Z", "quiet_for_hours=25", "quiet_after_hours=66.9"]);
+    assert.deepEqual(noticeArgv(c, read(notice("swarm.allowance", NOTICES["swarm.allowance"], null))), [...c.on_notice, "swarm.allowance", "month=2026-12", "used=8000", "allowance=10000", "state=warning"]);
+    for (const off of [{ on_notice: null }, { on_notice: [] }]) assert.equal(noticeArgv(off, read(notice("swarm.allowance"))), null);
+    // The config's own arguments are passed as they are written. What a notice holds stays inside its own argument.
+    const hostile = read(notice("swarm.connector_quiet", { connector: "--help", state: "$(touch /tmp/x); rm -rf ~ `id` | sh", quiet_for_hours: -1, a: "b c  d", eq: "x=y=z", quote: "'\"" }, "-rf"));
+    const argv = noticeArgv({ on_notice: ["tell", "{}", "$HOME"] }, hostile)!;
+    assert.deepEqual(argv, ["tell", "{}", "$HOME", "swarm.connector_quiet", "created_at=-rf", "connector=--help", "state=$(touch /tmp/x); rm -rf ~ `id` | sh", "quiet_for_hours=-1", "a=b c  d", "eq=x=y=z", "quote='\""]);
+    // Whatever a notice holds, nothing it adds begins with "-", and nothing holds a line break.
+    for (const added of argv.slice(3)) assert.ok(/^[a-z]/.test(added) && !/[\u0000-\u001f]/.test(added), added);
+  });
+
+  it("decides the command once for a notice, in dry_run says what it would run, and holds it to the hourly cap, apart from the cap on actions", () => {
+    const quiet = read(notice("swarm.connector_quiet"));
+    const c = { on_notice: ["tell"], dry_run: false, max_actions_per_hour: 2 };
+    const T = Date.UTC(2026, 11, 8, 11, 0, 5);
+    assert.deepEqual(noticeStep({ ...c, on_notice: null }, quiet, newNoticeMemory(), T), { status: "none", argv: null, reason: null });
+    const m = newNoticeMemory();
+    const first = noticeStep(c, quiet, m, T);
+    assert.deepEqual([first.status, first.argv?.slice(0, 2), first.reason], ["run", ["tell", "swarm.connector_quiet"], null]);
+    // The same signed request sent again while its signature is still good, and a little after: not run again.
+    for (const later of [1, 299_000, NOTICE_REMEMBER_MS]) assert.deepEqual([noticeStep(c, quiet, m, T + later).status, noticeStep(c, quiet, m, T + later).reason], ["skipped", "the same notice arrived in the last ten minutes: sent again, or replayed"]);
+    assert.equal(NOTICE_REMEMBER_MS, 600_000);
+    // Another notice, or the same one about another moment, is another notice.
+    assert.equal(noticeStep(c, read(notice("swarm.connector_quiet", NOTICES["swarm.connector_quiet"], "2026-12-09T11:00:00.000Z")), m, T + 1000).status, "run");
+    // Two were decided in this hour, which is the cap: a third is not run, and is not queued for later.
+    const third = noticeStep(c, read(notice("swarm.allowance")), m, T + 2000);
+    assert.deepEqual([third.status, third.reason], ["skipped", "over this responder's cap of 2 commands an hour for notices: not run"]);
+    assert.equal(noticeStep(c, read(notice("swarm.allowance")), m, T + 3_600_000 + 1001).status, "run", "and when the hour has passed there is room again");
+    // Once forgotten, the first one is a notice like any other again.
+    assert.equal(noticeStep({ ...c, max_actions_per_hour: 100 }, quiet, m, T + NOTICE_REMEMBER_MS + 1).status, "run");
+    // dry_run: decided the same way, and marked as not to run.
+    const dry = noticeStep({ ...c, dry_run: true }, quiet, newNoticeMemory(), T);
+    assert.deepEqual([dry.status, dry.argv?.[0]], ["dry_run", "tell"]);
+    // The cap on actions for incidents is not touched by any of it.
+    const memory = newMemory();
+    planned(plan(webhook(), config({ max_actions_per_hour: 1 }), memory, T));
+    assert.equal(memory.times.length, 1);
+    assert.equal(noticeStep({ on_notice: ["tell"], dry_run: false, max_actions_per_hour: 1 }, quiet, newNoticeMemory(), T).status, "run");
+  });
+
+  it("ships a sample notice, and the sample config leaves on_notice off", async () => {
+    const sample = read(JSON.parse(await readFile(new URL("../sample/notice.example.json", import.meta.url), "utf8")));
+    assert.deepEqual(sample, { type: "swarm.connector_quiet", createdAt: CREATED, fields: { connector: "okta", last_delivery_at: "2026-12-07T10:00:00.000Z", quiet_for_hours: 25, quiet_after_hours: 24 } });
+    const c = readConfig(JSON.parse(await readFile(new URL("../sample/config.example.json", import.meta.url), "utf8")));
+    assert.ok(c.ok && c.value.on_notice === null);
+  });
+});
+
+describe("responder: Radar's notices, end to end", () => {
+  type Line = Record<string, unknown>;
+  /** A responder whose rules would act on anything, beside a stand-in for Overwing, with the lines it logs about notices kept. */
+  const withResponder = async (over: Record<string, unknown>, run: (r: { url: string; lines: Line[]; reports: Report[]; memory: Memory; dir: string; marker: string }) => Promise<void>): Promise<void> => {
+    const dir = await mkdtemp(join(tmpdir(), "responder-notices-"));
+    const overwing = await overwingStub();
+    const marker = join(dir, "ran.txt");
+    const lines: Line[] = [];
+    const memory = newMemory();
+    const responder = await start(config({ overwing_url: overwing.url, listen: { host: "127.0.0.1", port: 0 }, dry_run: false, state_file: null, rules: [{ name: "anything", action: "revoke_identity", match: ".+", run: append(marker, "{target}") }, { name: "any address", action: "block_source", match: ".+", run: append(marker, "{target}") }], ...over }), memory, { log: (o) => void lines.push(o) });
+    try {
+      await run({ url: responder.url, lines, reports: overwing.reports, memory, dir, marker });
+    } finally {
+      await responder.stop();
+      await overwing.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  };
+  const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 150));
+
+  it("answers each of the five 200 when it is signed, logs it once, plans nothing, runs nothing and reports nothing", () =>
+    withResponder({}, async ({ url, lines, reports, memory, marker }) => {
+      for (const type of NOTICE_TYPES) {
+        const body = JSON.stringify(notice(type));
+        const res = await post(url, body);
+        assert.equal(res.status, 200, type);
+        assert.deepEqual(await res.json(), { received: true, notice: type });
+      }
+      await settle();
+      assert.deepEqual(lines, NOTICE_TYPES.map((type) => ({ event: "notice", type, created_at: CREATED, fields: NOTICES[type] })));
+      assert.deepEqual([reports.length, await text(marker), memory.done.size, memory.times.length, memory.pending.length], [0, "", 0, 0, 0]);
+      // A notice that names what an incident names, in an incident's own words, is still a notice: nothing is planned from it.
+      const dressed = JSON.stringify(notice("swarm.allowance", { id: INCIDENT, severity: "critical", response: { requested: true, actions: [{ action: "revoke_identity", actors: [USER] }] }, state: "refused" }));
+      assert.equal((await post(url, dressed)).status, 200);
+      await settle();
+      assert.deepEqual(lines.at(-1), { event: "notice", type: "swarm.allowance", created_at: CREATED, fields: { id: INCIDENT, severity: "critical", state: "refused" } });
+      assert.deepEqual([reports.length, await text(marker), memory.done.size], [0, "", 0]);
+    }));
+
+  it("answers a signed webhook of a type it does not know 200 too, and logs that", () =>
+    withResponder({}, async ({ url, lines, reports, memory, marker }) => {
+      for (const type of ["swarm.incident.triaged", "swarm.something_new", "evaluation.completed"]) {
+        const res = await post(url, JSON.stringify({ type, created_at: CREATED, data: { id: INCIDENT, severity: "critical", response: { requested: true, actions: [{ action: "revoke_identity", actors: [USER] }] } } }));
+        assert.equal(res.status, 200, type);
+        assert.deepEqual(await res.json(), { received: true, steps: 0, note: "A type this responder does not know: accepted and logged, nothing done." });
+      }
+      await settle();
+      assert.deepEqual(lines, ["swarm.incident.triaged", "swarm.something_new", "evaluation.completed"].map((type) => ({ event: "unknown_type", type })));
+      assert.deepEqual([reports.length, await text(marker), memory.done.size], [0, "", 0]);
+    }));
+
+  it("refuses a notice with a bad signature or a stale time exactly as it refuses an incident's webhook, and logs no notice", () =>
+    withResponder({ on_notice: record("unused") }, async ({ url, lines, marker }) => {
+      const stale = Math.floor(Date.now() / 1000) - 301;
+      for (const body of [JSON.stringify(notice("swarm.connector_quiet")), JSON.stringify(webhook()), JSON.stringify({ type: "swarm.something_new", data: {} })]) {
+        const refused = [await fetch(url, { method: "POST", body }), await post(url, body, sign(body, undefined, "wrong")), await post(url, body, sign(body, stale)), await post(url, `${body} `, sign(body)), await post(url, body, "t=1,v1=zz")];
+        assert.deepEqual(refused.map((r) => r.status), [401, 401, 401, 401, 401], body.slice(0, 40));
+        assert.deepEqual((await Promise.all(refused.map((r) => r.json() as Promise<{ error: string }>))).map((r) => r.error), ["No signature.", "The signature does not match.", "The signature is too old, or this machine's clock is wrong.", "The signature does not match.", "The signature is not in the form t=...,v1=...."]);
+      }
+      await settle();
+      assert.deepEqual([lines, await text(marker)], [[], ""]);
+      // What is signed and is not JSON, or is no webhook, is answered as it always was.
+      assert.equal((await post(url, "not json")).status, 400);
+      const none = await post(url, JSON.stringify({ data: {} }));
+      assert.deepEqual([none.status, await none.json()], [200, { received: true, steps: 0, note: "Not a webhook." }]);
+      assert.deepEqual(lines, []);
+    }));
+
+  it("still acts on an incident's webhook as before, between notices", () =>
+    withResponder({}, async ({ url, lines, reports, marker }) => {
+      assert.equal((await post(url, JSON.stringify(notice("swarm.scan_truncated")))).status, 200);
+      const res = await post(url, JSON.stringify(webhook()));
+      assert.deepEqual([res.status, await res.json()], [202, { received: true, incident: INCIDENT, steps: 3 }]);
+      assert.equal((await post(url, JSON.stringify(notice("swarm.connector_resumed")))).status, 200);
+      await until(() => reports.length >= 3);
+      assert.deepEqual(reports.map((r) => [r.body.action, r.body.status]), [["revoke_identity", "done"], ["block_source", "done"], ["rotate_secrets", "skipped"]]);
+      assert.deepEqual((await text(marker)).trim().split("\n"), [USER, "ip:203.0.113.7"]);
+      assert.deepEqual(lines.map((l) => [l.event, l.type]), [["notice", "swarm.scan_truncated"], ["notice", "swarm.connector_resumed"]]);
+    }));
+
+  it("runs on_notice with the notice as arguments and no shell, once for a notice, and reports nothing", () =>
+    withResponder({}, async ({ dir }) => {
+      const ran = join(dir, "notices.jsonl");
+      const canary = join(dir, "canary");
+      await withResponder({ on_notice: record(ran, "--from", "radar") }, async ({ url, lines, reports }) => {
+        // A field that would be a command line, if anything read it as one.
+        const hostile = { ...NOTICES["swarm.connector_quiet"], connector: `$(touch ${canary}); touch ${canary} #`, note: "--help" };
+        const body = JSON.stringify(notice("swarm.connector_quiet", hostile));
+        assert.equal((await post(url, body)).status, 200);
+        await until(async () => (await text(ran)).includes("\n"));
+        const given = (await text(ran)).trim().split("\n").map((l) => JSON.parse(l) as string[]);
+        assert.deepEqual(given, [["--from", "radar", "swarm.connector_quiet", `created_at=${CREATED}`, `connector=$(touch ${canary}); touch ${canary} #`, "last_delivery_at=2026-12-07T10:00:00.000Z", "quiet_for_hours=25", "quiet_after_hours=66.9", "note=--help"]]);
+        assert.equal(await text(canary), "", "nothing read it as a command line");
+        await assert.rejects(stat(canary));
+        // The same signed request again, as a replay would send it: accepted, logged, and the command is not run again.
+        assert.equal((await post(url, body)).status, 200);
+        assert.equal((await post(url, JSON.stringify(notice("swarm.allowance")))).status, 200);
+        await until(async () => (await text(ran)).trim().split("\n").length >= 2);
+        await settle();
+        assert.equal((await text(ran)).trim().split("\n").length, 2, "once for the connector's notice, once for the allowance's");
+        assert.deepEqual(lines.map((l) => [l.event, l.type, l.status ?? null]), [
+          ["notice", "swarm.connector_quiet", null],
+          ["notice_command", "swarm.connector_quiet", "done"],
+          ["notice", "swarm.connector_quiet", null],
+          ["notice_command", "swarm.connector_quiet", "skipped"],
+          ["notice", "swarm.allowance", null],
+          ["notice_command", "swarm.allowance", "done"],
+        ]);
+        assert.equal(lines[3]!.detail, "the same notice arrived in the last ten minutes: sent again, or replayed");
+        assert.equal(reports.length, 0);
+      });
+    }));
+
+  it("in dry_run runs nothing for a notice and says what it would have run; and a command that fails is logged as failed", () =>
+    withResponder({}, async ({ dir }) => {
+      const ran = join(dir, "notices.jsonl");
+      await withResponder({ dry_run: true, on_notice: record(ran) }, async ({ url, lines, reports }) => {
+        assert.equal((await post(url, JSON.stringify(notice("swarm.long_look_truncated")))).status, 200);
+        await until(() => lines.length >= 2);
+        assert.deepEqual(lines[1], { event: "notice_command", type: "swarm.long_look_truncated", status: "dry_run", command: [...record(ran), "swarm.long_look_truncated", `created_at=${CREATED}`, "day=2026-12-08", "scanned=50000", "window_hours=48"], detail: null });
+        await settle();
+        assert.deepEqual([await text(ran), reports.length], ["", 0]);
+      });
+      await withResponder({ on_notice: [process.execPath, "-e", "process.stderr.write('pager is down'); process.exit(4)"] }, async ({ url, lines }) => {
+        assert.equal((await post(url, JSON.stringify(notice("swarm.connector_quiet")))).status, 200, "answered before the command is done, and whatever becomes of it");
+        await until(() => lines.length >= 2);
+        assert.deepEqual([lines[1]!.event, lines[1]!.status, lines[1]!.detail], ["notice_command", "failed", "exit 4: pager is down"]);
+      });
+    }));
+});
+
+describe("responder: the command line, for a notice", () => {
+  const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+  const SAMPLE = fileURLToPath(new URL("../sample/notice.example.json", import.meta.url));
+  const cli = (args: string[]): Promise<{ code: number | string | null; stdout: string; stderr: string }> =>
+    new Promise((resolve) => {
+      execFile(process.execPath, [CLI, ...args], { timeout: 30_000 }, (err, stdout, stderr) => resolve({ code: err ? ((err as { code?: number | string | null }).code ?? null) : 0, stdout, stderr }));
+    });
+  const within = async (over: Record<string, unknown>, run: (dir: string, configFile: string) => Promise<void>): Promise<void> => {
+    const dir = await mkdtemp(join(tmpdir(), "responder-cli-notice-"));
+    try {
+      await writeFile(join(dir, "config.json"), JSON.stringify({ listen: { host: "127.0.0.1", port: 0 }, rules: [], ...over }));
+      await run(dir, join(dir, "config.json"));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  };
+
+  it("test says what a saved notice would lead to: logged and nothing to do, or the command on_notice would run", () =>
+    within({}, async (dir, configFile) => {
+      const off = await cli(["test", "--config", configFile, "--webhook", SAMPLE]);
+      assert.deepEqual([off.code, off.stdout, off.stderr], [0, "notice swarm.connector_quiet: logged, nothing to do\n", ""]);
+      await writeFile(configFile, JSON.stringify({ rules: [], on_notice: ["/usr/local/bin/tell-oncall", "--from", "overwing-radar"] }));
+      const on = await cli(["test", "--config", configFile, "--webhook", SAMPLE]);
+      assert.deepEqual([on.code, on.stdout], [0, `notice swarm.connector_quiet: logged; on_notice would run  ${JSON.stringify(["/usr/local/bin/tell-oncall", "--from", "overwing-radar", "swarm.connector_quiet", `created_at=${CREATED}`, "connector=okta", "last_delivery_at=2026-12-07T10:00:00.000Z", "quiet_for_hours=25", "quiet_after_hours=24"])}\n`]);
+      const unknown = join(dir, "new.json");
+      await writeFile(unknown, JSON.stringify({ type: "swarm.something_new", data: {} }));
+      const later = await cli(["test", "--config", configFile, "--webhook", unknown]);
+      assert.deepEqual([later.code, later.stdout], [0, "unknown type swarm.something_new: accepted and logged, nothing to do\n"]);
+      // An incident's webhook is explained as before, and what is no webhook is still an error.
+      const incident = await cli(["test", "--config", fileURLToPath(new URL("../sample/config.example.json", import.meta.url)), "--webhook", fileURLToPath(new URL("../sample/webhook.example.json", import.meta.url))]);
+      assert.match(incident.stdout, /^skip  quarantine_surface .*\nwould run  \[quarantine an IAM user\]  \["aws","iam","put-user-policy"/);
+      await writeFile(unknown, JSON.stringify({ data: {} }));
+      const none = await cli(["test", "--config", configFile, "--webhook", unknown]);
+      assert.deepEqual([none.code, none.stderr], [1, "Not a webhook.\n"]);
+    }));
+
+  it("check says what becomes of a notice, with on_notice and without", () =>
+    within({}, async (_dir, configFile) => {
+      const off = await cli(["check", "--config", configFile]);
+      assert.match(off.stdout, /\nRadar's notices \(swarm\.allowance, swarm\.scan_truncated, swarm\.long_look_truncated, swarm\.connector_quiet, swarm\.connector_resumed\) are accepted and logged, and so is a signed webhook of a type this version does not know\. on_notice is not set: nothing is run for one\.\n/);
+      await writeFile(configFile, JSON.stringify({ rules: [], on_notice: ["tell-oncall"], max_actions_per_hour: 7 }));
+      assert.match((await cli(["check", "--config", configFile])).stdout, /For a notice, on_notice would run \["tell-oncall"\] with the notice's type and fields added as arguments, at most 7 times an hour\./);
+      await writeFile(configFile, JSON.stringify({ rules: [], on_notice: ["tell-oncall"], dry_run: false }));
+      assert.match((await cli(["check", "--config", configFile])).stdout, /For a notice, on_notice runs \["tell-oncall"\] with/);
+    }));
+
+  it("says the same version everywhere it says one", async () => {
+    const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    assert.equal(pkg.version, "0.3.0");
+    const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+    assert.match(readme, /\n## Changes in 0\.3\n/);
+    assert.match(readme, /\n## Radar's other webhooks\n/);
+    for (const type of NOTICE_TYPES) assert.ok(readme.includes(`| \`${type}\` |`), type);
+    assert.match(readme, /A signed webhook of a type this version does not know is accepted the same way: answered `200`\s+and logged as `"event": "unknown_type"`\./);
   });
 });

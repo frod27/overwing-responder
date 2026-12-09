@@ -27,6 +27,7 @@ node src/cli.ts check --config config.json
 
 ```
 node src/cli.ts test  --config config.json --webhook sample/webhook.example.json   # what a webhook would lead to; runs nothing
+node src/cli.ts test  --config config.json --webhook sample/notice.example.json    # the same for one of Radar's notices
 OVERWING_WEBHOOK_SECRET=... OVERWING_API_KEY=... node src/cli.ts serve --config config.json
 ```
 
@@ -86,6 +87,7 @@ matches wins. The actions Overwing can ask for are `revoke_identity`, `block_sou
 | `command_timeout_seconds` | `30` | How long a command may take. 300 at most. |
 | `state_file` | `overwing-responder-state.json` | The file the responder keeps its memory in. A relative path is taken from the folder of the config file. `null` keeps the memory in the process only: see the warning below. |
 | `pass_env` | `[]` | Names of environment variables a command may see, besides `PATH`, `HOME`, `LANG` and `TZ`. |
+| `on_notice` | `null` | A command of your own, as a list of arguments, run when one of Radar's notices arrives. `null` runs nothing. See "Radar's other webhooks". |
 | `allow_private_sources` | `false` | Lets `block_source` act on private, loopback and unspecified addresses. |
 | `protect` | `[]` | Regular expressions. A target that matches one, in full, is never acted on. |
 | `rules` | none; required | The rules: `name`, `action`, `match`, `run`, and optionally `detectors`. With no rule, nothing is ever run. |
@@ -198,6 +200,59 @@ each of those steps again when it runs it.
   cancel what is queued, stop the responder, set `pending` to `[]` in the state file, and start
   it again.
 
+## Radar's other webhooks
+
+Radar sends your webhook five more signed events. They are about your account, not about an
+incident, and they ask for nothing. The responder checks each as it checks an incident's webhook
+(the signature, and that it is less than five minutes old), answers `200`, and writes one line to
+its log: `"event": "notice"`, the type, and the notice's fields. It plans no step, runs none of
+your rules and reports nothing back.
+
+| Webhook | What it says | What to do when you see it |
+|---|---|---|
+| `swarm.allowance` | Your account has used most of the month's events (`"state": "warning"`), or an event was refused for the allowance (`"state": "refused"`). | At `refused`, Radar is no longer storing what you send, except events that touch a decoy. Send less, or raise the allowance, and find out what sent so much: using up an allowance is one way to stop being watched. |
+| `swarm.scan_truncated` | More events arrived in a scan's window than a scan reads. The oldest were not looked at. | Find the sender that is flooding. It may be a fault of your own, or somebody burying what they did. |
+| `swarm.long_look_truncated` | The same for the long look, over many hours. | The same. |
+| `swarm.connector_quiet` | A connector that was delivering (`aws`, `okta`, `entra`, `google-workspace`) has delivered nothing for `quiet_for_hours`. | Check that its delivery stream, rule, event hook or job still exists and still runs. A feed that was cut says nothing of its own end: this notice is the only sign of it. |
+| `swarm.connector_resumed` | That connector has delivered again. | Nothing was stored between `quiet_from` and `quiet_to`: read that span in the source's own log. One record and nothing accepted is what a delivery made up to end the silence would look like. |
+
+A signed webhook of a type this version does not know is accepted the same way: answered `200`
+and logged as `"event": "unknown_type"`. An endpoint that refuses what it does not handle makes
+the sender count a failure and try less often, and a notice that a connector went quiet is given
+up on after five failed tries. Only a request whose signature does not match, or that is more than
+five minutes old, is refused.
+
+Of a notice, the log keeps each field whose value is a number or a short string with no line
+break in it. Anything else in it is left out.
+
+### A command of your own for notices: `on_notice`
+
+A line in a log is easy to miss. `on_notice` names one command to run when a notice arrives: a
+script that pages somebody, or posts to a channel.
+
+```json
+"on_notice": ["/usr/local/bin/tell-oncall", "--from", "overwing-radar"]
+```
+
+The notice is added after your arguments, as arguments: its type, then `created_at=...`, then each
+field as `name=value`. For a connector gone quiet the command above is run as:
+
+```
+/usr/local/bin/tell-oncall --from overwing-radar swarm.connector_quiet created_at=2026-12-08T11:00:00.000Z connector=okta last_delivery_at=2026-12-07T10:00:00.000Z quiet_for_hours=25 quiet_after_hours=24
+```
+
+- It is a list of arguments, run with no shell, as a rule's command is. Nothing of the notice is
+  put inside an argument you wrote, so `on_notice` takes no placeholders, and nothing that is
+  added can be read as an option: each begins with a fixed word or a field's name.
+- With `dry_run` on it is not run: the log says what would have run (`"event": "notice_command"`,
+  `"status": "dry_run"`).
+- It is run once for a notice. The same notice arriving again within ten minutes is logged and
+  the command is not run again. This is remembered in the process only.
+- At most `max_actions_per_hour` of these commands run in an hour, counted apart from the actions
+  taken for incidents. One over the cap is not run and not queued; the notice is still in the log.
+- It is given the same environment as a rule's command, has `command_timeout_seconds` to finish,
+  and what it did is logged and not reported to Overwing.
+
 ## What keeps it from doing more than it was asked
 
 - A request is refused unless its signature matches your webhook secret, and unless it is less
@@ -229,6 +284,8 @@ each of those steps again when it runs it.
   that moment, with the command your own rule names.
 - `dry_run` is on until you turn it off: every step is logged and reported as what would have run.
 - Reports go to your `overwing_url` and nowhere else, whatever a webhook says.
+- A notice, or a webhook of a type the responder does not know, leads to no step. The one command
+  a notice can lead to is the one you named in `on_notice`, with the notice as its last arguments.
 
 `npm test` covers each of these.
 
@@ -241,6 +298,15 @@ command's output is sent.
 
 A step that waits for the hourly cap is reported twice: as `skipped` when it is queued, and again
 when it is run or given up on.
+
+## Changes in 0.3
+
+- Radar's five notices about your account are logged, each as one line. They were already answered
+  `200`, with nothing in the log to show that one had come.
+- A signed webhook of a type the responder does not know is logged as `unknown_type`.
+- `on_notice` names a command of your own to run when a notice arrives. Off unless set.
+- `test` says what a saved notice would lead to. It used to end with an error for anything that
+  was not an incident's webhook.
 
 ## Changes in 0.2
 

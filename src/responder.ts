@@ -14,6 +14,13 @@
  *   - the same target is acted on once for an incident, however often the webhook repeats;
  *   - there is a cap on actions an hour (what is over it waits its turn, for a day at most), and
  *     `dry_run` is on until the customer turns it off.
+ *
+ * Radar sends the same endpoint five other signed webhooks, about the account and not about an
+ * incident: its notices. They ask for nothing, so nothing is planned for one. A notice is accepted and
+ * logged, and so is a signed webhook of a type this version has never heard of: an endpoint that
+ * refuses what it does not handle makes the sender count a failure and back off, and the one notice an
+ * account must not miss is that a connector went quiet. The customer may name one command of its own
+ * to be told of a notice (`on_notice`); it is built and held as a rule's command is.
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
@@ -51,10 +58,16 @@ export type Config = {
   pass_env: string[];
   /** The file the memory is kept in between restarts; a relative path is beside the config. null keeps it in the process only. */
   state_file: string | null;
+  /**
+   * A command of the customer's own, as an argument list, run when one of Radar's notices arrives; null
+   * runs nothing. The notice is added after it as arguments: its type, when it was made, then each of its
+   * fields as name=value. Nothing is put inside an argument the config wrote.
+   */
+  on_notice: string[] | null;
   rules: Rule[];
 };
 
-export const DEFAULTS = { listen: { host: "127.0.0.1", port: 8790 }, overwing_url: "https://overwing.ai", dry_run: true, min_severity: "critical" as const, max_actions_per_hour: 10, command_timeout_seconds: 30, protect: [] as string[], allow_private_sources: false, pass_env: [] as string[], state_file: "overwing-responder-state.json" as string | null };
+export const DEFAULTS = { listen: { host: "127.0.0.1", port: 8790 }, overwing_url: "https://overwing.ai", dry_run: true, min_severity: "critical" as const, max_actions_per_hour: 10, command_timeout_seconds: 30, protect: [] as string[], allow_private_sources: false, pass_env: [] as string[], state_file: "overwing-responder-state.json" as string | null, on_notice: null as string[] | null };
 /** No config can raise these. `queued` is how many steps may wait for the hourly cap at one time. */
 export const CEILINGS = { max_actions_per_hour: 100, command_timeout_seconds: 300, rules: 100, queued: 1000 };
 
@@ -90,7 +103,7 @@ const readDetectors = (v: unknown): string[] | null => (Array.isArray(v) && v.le
 
 export function readConfig(raw: unknown): Read<Config> {
   if (!isObject(raw)) return bad("The config must be an object.");
-  const known = ["listen", "overwing_url", "dry_run", "min_severity", "max_actions_per_hour", "command_timeout_seconds", "protect", "allow_private_sources", "pass_env", "state_file", "rules"];
+  const known = ["listen", "overwing_url", "dry_run", "min_severity", "max_actions_per_hour", "command_timeout_seconds", "protect", "allow_private_sources", "pass_env", "state_file", "on_notice", "rules"];
   const extra = Object.keys(raw).find((k) => !known.includes(k));
   if (extra) return bad(`Unknown field: ${extra}.`);
   const c: Config = { ...DEFAULTS, listen: { ...DEFAULTS.listen }, protect: [], pass_env: [], rules: [] };
@@ -142,6 +155,13 @@ export function readConfig(raw: unknown): Read<Config> {
   if (raw.state_file !== undefined) {
     if (raw.state_file !== null && (typeof raw.state_file !== "string" || raw.state_file.length === 0 || raw.state_file.length > 1000 || raw.state_file.includes("\u0000"))) return bad("state_file must be a file path, or null to keep the memory in the process only.");
     c.state_file = raw.state_file;
+  }
+  if (raw.on_notice !== undefined && raw.on_notice !== null) {
+    const run = raw.on_notice;
+    if (!Array.isArray(run) || run.length === 0 || run.length > 50 || !run.every((a) => typeof a === "string" && a.length > 0 && a.length <= 1000)) return bad("on_notice must be a command as a list of 1 to 50 arguments, or null. It is run as it is, with no shell.");
+    // Nothing is filled into this command. A placeholder in it would be passed on as it is written, which is never what was meant.
+    if ((run as string[]).some((a) => /\{(target|[1-9])\}/.test(a))) return bad("on_notice takes no placeholders: the notice's type and its fields are added after it, as arguments.");
+    c.on_notice = [...(run as string[])];
   }
   if (!Array.isArray(raw.rules)) return bad("rules must be a list. With no rule, nothing is ever run.");
   if (raw.rules.length > CEILINGS.rules) return bad(`At most ${CEILINGS.rules} rules.`);
@@ -411,6 +431,104 @@ export function drain(config: Config, memory: Memory, nowMs: number): Step[] {
 export function forget(memory: Memory, nowMs: number): void {
   for (const [key, at] of memory.done) if (at < nowMs - REMEMBER_MS) memory.done.delete(key);
   memory.times = memory.times.filter((t) => t > nowMs - HOUR);
+}
+
+/**
+ * Radar's other webhooks: what it tells an account about itself. Each is signed and sent as an incident
+ * webhook is, to the same address. None asks for anything.
+ */
+export const NOTICE_TYPES = ["swarm.allowance", "swarm.scan_truncated", "swarm.long_look_truncated", "swarm.connector_quiet", "swarm.connector_resumed"] as const;
+export type NoticeType = (typeof NOTICE_TYPES)[number];
+/** A notice as the responder keeps it: its type, when Overwing made it, and its fields, each a short plain string or a number. */
+export type Notice = { type: NoticeType; createdAt: string | null; fields: Record<string, string | number> };
+
+/** What a signed body is: an incident's webhook, a notice, a webhook of a type this version does not know, or no webhook at all. */
+export type Received = { kind: "incident" } | { kind: "notice"; notice: Notice } | { kind: "unknown_type"; type: string } | { kind: "not_a_webhook" };
+
+const FIELD_NAME = /^[a-z][a-z0-9_]{0,39}$/;
+const MAX_FIELDS = 20;
+const MAX_VALUE = 200;
+/** A string that may be logged, and handed to a command as part of an argument: short, and with no line break or other control character in it. */
+const plainText = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]/.test(v);
+
+/**
+ * The fields of a notice that are kept: those with a plain lower-case name whose value is a short plain
+ * string or a finite number, the first twenty of them. Anything else (a list, an object, a long or
+ * multi-line string) is left out and not cut to fit: a notice is somebody else's JSON, and what is logged
+ * and passed on is only what could be read whole.
+ */
+function noticeFields(data: unknown): Record<string, string | number> {
+  const out: Record<string, string | number> = {};
+  if (!isObject(data)) return out;
+  for (const name of Object.keys(data)) {
+    if (Object.keys(out).length >= MAX_FIELDS) break;
+    const v = data[name];
+    if (!FIELD_NAME.test(name)) continue;
+    if ((typeof v === "number" && Number.isFinite(v)) || plainText(v, MAX_VALUE)) out[name] = v;
+  }
+  return out;
+}
+
+/**
+ * Says what a body is, once its signature has been checked. Only the type decides: a webhook of a type
+ * this version does not know is still a webhook, and is accepted. "Not a webhook" is a body that is not
+ * an object, or names no type.
+ */
+export function readWebhook(webhook: unknown): Received {
+  if (!isObject(webhook) || typeof webhook.type !== "string" || webhook.type.length === 0) return { kind: "not_a_webhook" };
+  if (webhook.type === "swarm.incident.opened" || webhook.type === "swarm.incident.updated") return { kind: "incident" };
+  const known = NOTICE_TYPES.find((t) => t === webhook.type);
+  if (known) return { kind: "notice", notice: { type: known, createdAt: plainText(webhook.created_at, 40) ? webhook.created_at : null, fields: noticeFields(webhook.data) } };
+  // The type is logged, so it is held as a field's value is. One that is not a plain name is not repeated.
+  return { kind: "unknown_type", type: plainText(webhook.type, 100) && /^[A-Za-z0-9_.:-]+$/.test(webhook.type) ? webhook.type : "(not a plain name)" };
+}
+
+/**
+ * The command for a notice, or null when the config names none: the config's own argument list as it is
+ * written, and after it the notice as arguments. First its type, then `created_at=` when the notice says
+ * when it was made, then each kept field as `name=value`, in the order the notice gives them.
+ *
+ * Nothing of the notice is put inside an argument the config wrote, and none of what is added can be an
+ * option: the type is one of five fixed words, and every other argument begins with a field's name,
+ * which begins with a letter. A value is a number, or a string with no line break in it. No shell reads
+ * any of it: cli.ts runs the list as it is.
+ */
+export function noticeArgv(config: Pick<Config, "on_notice">, notice: Notice): string[] | null {
+  if (!config.on_notice || config.on_notice.length === 0) return null;
+  return [...config.on_notice, notice.type, ...(notice.createdAt ? [`created_at=${notice.createdAt}`] : []), ...Object.entries(notice.fields).map(([name, value]) => `${name}=${String(value)}`)];
+}
+
+/** What the responder remembers of notices, in the process only: the ones it ran its command for, and when its commands for notices were decided. */
+export type NoticeMemory = { seen: Map<string, number>; times: number[] };
+export const newNoticeMemory = (): NoticeMemory => ({ seen: new Map(), times: [] });
+/** How long a notice is remembered, so that the same one is not answered with a second command: twice as long as a signature is good for. */
+export const NOTICE_REMEMBER_MS = 2 * TOLERANCE_SECONDS * 1000;
+
+export type NoticeStep = { status: "none" | "run" | "dry_run" | "skipped"; argv: string[] | null; reason: string | null };
+
+/**
+ * What to do about one notice, beyond logging it. Nothing, unless the config names a command. Then the
+ * command is held as a rule's is:
+ *   - `dry_run` is on until the customer turns it off: the command is logged as what would run;
+ *   - the same notice is answered once. A signed request can be sent again for as long as its signature
+ *     is good (five minutes), and a second copy must not run the command a second time. Remembered in the
+ *     process only: after a restart, a copy that arrives within those five minutes runs it again;
+ *   - there is a cap an hour, the same number as for actions and counted apart from them, so that notices
+ *     can never use up the room an incident needs. A command over it is not run and not queued: the
+ *     notice is in the log.
+ * `memory` is updated when the command will run, so calling this is deciding to run it.
+ */
+export function noticeStep(config: Pick<Config, "on_notice" | "dry_run" | "max_actions_per_hour">, notice: Notice, memory: NoticeMemory, nowMs: number): NoticeStep {
+  const argv = noticeArgv(config, notice);
+  if (!argv) return { status: "none", argv: null, reason: null };
+  for (const [key, at] of memory.seen) if (at < nowMs - NOTICE_REMEMBER_MS) memory.seen.delete(key);
+  memory.times = memory.times.filter((t) => t > nowMs - HOUR);
+  const key = JSON.stringify([notice.type, notice.createdAt, notice.fields]);
+  if (memory.seen.has(key)) return { status: "skipped", argv, reason: "the same notice arrived in the last ten minutes: sent again, or replayed" };
+  if (memory.times.length >= config.max_actions_per_hour) return { status: "skipped", argv, reason: `over this responder's cap of ${config.max_actions_per_hour} commands an hour for notices: not run` };
+  memory.seen.set(key, nowMs);
+  memory.times.push(nowMs);
+  return { status: config.dry_run ? "dry_run" : "run", argv, reason: null };
 }
 
 const isTime = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
