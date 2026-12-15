@@ -15,7 +15,7 @@
  *   - there is a cap on actions an hour (what is over it waits its turn, for a day at most), and
  *     `dry_run` is on until the customer turns it off.
  *
- * Radar sends the same endpoint five other signed webhooks, about the account and not about an
+ * Harrier sends the same endpoint five other signed webhooks, about the account and not about an
  * incident: its notices. They ask for nothing, so nothing is planned for one. A notice is accepted and
  * logged, and so is a signed webhook of a type this version has never heard of: an endpoint that
  * refuses what it does not handle makes the sender count a failure and back off, and the one notice an
@@ -59,7 +59,7 @@ export type Config = {
   /** The file the memory is kept in between restarts; a relative path is beside the config. null keeps it in the process only. */
   state_file: string | null;
   /**
-   * A command of the customer's own, as an argument list, run when one of Radar's notices arrives; null
+   * A command of the customer's own, as an argument list, run when one of Harrier's notices arrives; null
    * runs nothing. The notice is added after it as arguments: its type, when it was made, then each of its
    * fields as name=value. Nothing is put inside an argument the config wrote.
    */
@@ -345,7 +345,7 @@ function command(compiled: Compiled, action: ActionName, target: string, detecto
  */
 export function plan(webhook: unknown, config: Config, memory: Memory, nowMs: number): { ok: true; incident: string; reportTo: string | null; steps: Step[] } | { ok: false; error: string } {
   if (!isObject(webhook) || !isObject(webhook.data)) return bad("Not a webhook.");
-  if (webhook.type !== "swarm.incident.opened" && webhook.type !== "swarm.incident.updated") return bad("Not a Radar incident webhook.");
+  if (webhook.type !== "swarm.incident.opened" && webhook.type !== "swarm.incident.updated") return bad("Not a Harrier incident webhook.");
   const d = webhook.data;
   const incident = typeof d.id === "string" && INCIDENT.test(d.id) ? d.id : null;
   if (!incident) return bad("The webhook names no incident.");
@@ -434,7 +434,7 @@ export function forget(memory: Memory, nowMs: number): void {
 }
 
 /**
- * Radar's other webhooks: what it tells an account about itself. Each is signed and sent as an incident
+ * Harrier's other webhooks: what it tells an account about itself. Each is signed and sent as an incident
  * webhook is, to the same address. None asks for anything.
  */
 export const NOTICE_TYPES = ["swarm.allowance", "swarm.scan_truncated", "swarm.long_look_truncated", "swarm.connector_quiet", "swarm.connector_resumed"] as const;

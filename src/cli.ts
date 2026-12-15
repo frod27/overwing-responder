@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * overwing-responder: carries out, on your side and with your own credentials, what an Overwing Radar
+ * overwing-responder: carries out, on your side and with your own credentials, what an Overwing Harrier
  * incident asks for, and reports back what it did.
  *
  *   overwing-responder check --config <file>                       validate the config and print each rule
@@ -13,7 +13,7 @@
  * config turns it off. What was acted on, what counts against the hourly cap and what waits for it are
  * kept in the state file, so a restart does not forget them.
  *
- * Radar's other webhooks (the account's allowance, a scan cut short, a connector gone quiet or back) are
+ * Harrier's other webhooks (the account's allowance, a scan cut short, a connector gone quiet or back) are
  * accepted and logged, and so is a signed webhook of a type this version does not know: nothing is run
  * for one unless the config names a command in `on_notice`, and nothing is reported back.
  */
@@ -100,7 +100,7 @@ function describe(c: Config, stateFile: string | null): string {
     `A command sees ${[...ALWAYS_PASSED, ...c.pass_env].join(", ")} of this environment, and nothing else of it.`,
     c.allow_private_sources ? "block_source acts on private, loopback and unspecified addresses too." : "block_source does not act on a private, loopback or unspecified address.",
     c.protect.length ? `Never acts on: ${c.protect.join("  ")}` : "No target is protected.",
-    `Radar's notices (${NOTICE_TYPES.join(", ")}) are accepted and logged, and so is a signed webhook of a type this version does not know. ${c.on_notice ? `For a notice, on_notice ${c.dry_run ? "would run" : "runs"} ${JSON.stringify(c.on_notice)} with the notice's type and fields added as arguments, at most ${c.max_actions_per_hour} times an hour.` : "on_notice is not set: nothing is run for one."}`,
+    `Harrier's notices (${NOTICE_TYPES.join(", ")}) are accepted and logged, and so is a signed webhook of a type this version does not know. ${c.on_notice ? `For a notice, on_notice ${c.dry_run ? "would run" : "runs"} ${JSON.stringify(c.on_notice)} with the notice's type and fields added as arguments, at most ${c.max_actions_per_hour} times an hour.` : "on_notice is not set: nothing is run for one."}`,
     c.rules.length ? "Rules, first match wins:" : "No rules: nothing is ever run.",
     ...c.rules.map((r) => `  ${r.name}: ${r.action} of /${r.match}/${r.detectors ? ` found by ${r.detectors.join(", ")} only` : ""} runs ${JSON.stringify(r.run)}`),
   ];
@@ -258,7 +258,7 @@ export function serve(config: Config, env: { secret: string; key?: string; name?
     tick(at);
     const got = readWebhook(webhook);
     if (got.kind === "notice") {
-      // One of Radar's notices about the account. It asks for nothing: it is logged, the customer's own command
+      // One of Harrier's notices about the account. It asks for nothing: it is logged, the customer's own command
       // for notices is run if there is one, and it is answered at once and never refused.
       const { notice } = got;
       say({ event: "notice", type: notice.type, created_at: notice.createdAt, fields: notice.fields });
