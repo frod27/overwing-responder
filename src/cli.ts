@@ -22,7 +22,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, fchmodSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { dirname, resolve as resolvePath } from "node:path";
-import { ALWAYS_PASSED, NOTICE_TYPES, commandEnv, drain, forget, newMemory, newNoticeMemory, noticeArgv, noticeStep, plan, readConfig, readState, readWebhook, reportUrl, verifySignature, writeState, type Asked, type Config, type Memory, type Notice, type NoticeStep, type Step } from "./responder.ts";
+import { ALWAYS_PASSED, NOTICE_TYPES, commandEnv, drain, forget, keyOf, newMemory, newNoticeMemory, noticeArgv, noticeStep, plan, readConfig, readState, readWebhook, reportUrl, verifySignature, writeState, type Asked, type Config, type Memory, type Notice, type NoticeStep, type Step } from "./responder.ts";
 
 /** Room for an incident that names 200 long identities under each of its actions. */
 const MAX_BODY = 1024 * 1024;
@@ -96,6 +96,9 @@ function describe(c: Config, stateFile: string | null): string {
     `Listens on ${c.listen.host}:${c.listen.port}. Reports to ${c.overwing_url}.`,
     c.dry_run ? "dry_run is ON: nothing is run. Each step is logged and reported as what would have been done." : "dry_run is OFF: matching commands are run.",
     `Acts on incidents of severity ${c.min_severity}${c.min_severity === "high" ? " and critical" : ""}, at most ${c.max_actions_per_hour} actions an hour, ${c.command_timeout_seconds} seconds a command. A step over the cap waits for room, 24 hours at most.`,
+    c.approved_min_severity === c.min_severity
+      ? "An action somebody approved on an incident is held to the same severity: approved_min_severity is not set lower. One below it is reported as skipped, once."
+      : `An action somebody approved on an incident is acted on from severity ${c.approved_min_severity} (approved_min_severity), by the same rules, protect list and cap as any other.`,
     stateFile ? `Keeps its memory in ${stateFile}.${c.dry_run ? " While dry_run is on it reads that file and adds nothing to it." : ""}` : "state_file is null: the memory is kept in the process only. After a restart, a webhook replayed within five minutes runs again, the hourly cap starts from zero and the steps that waited for it are lost.",
     `A command sees ${[...ALWAYS_PASSED, ...c.pass_env].join(", ")} of this environment, and nothing else of it.`,
     c.allow_private_sources ? "block_source acts on private, loopback and unspecified addresses too." : "block_source does not act on a private, loopback or unspecified address.",
@@ -123,13 +126,20 @@ function run(argv: string[], timeoutSeconds: number, env: Record<string, string>
   });
 }
 
-async function report(url: string | null, key: string | undefined, body: Record<string, unknown>): Promise<void> {
-  if (!url || !key) return;
+/**
+ * Sends one report. Answers whether it is worth sending again: true when it did not get there at all, or
+ * the other side was not able to take it just then (a 5xx, or 429). A refusal it would give every time
+ * (a 4xx) is not, and neither is having nowhere to send it or no key.
+ */
+async function report(url: string | null, key: string | undefined, body: Record<string, unknown>): Promise<{ again: boolean }> {
+  if (!url || !key) return { again: false };
   try {
     const r = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000) });
     if (!r.ok) log({ event: "report_refused", status: r.status });
+    return { again: r.status >= 500 || r.status === 429 };
   } catch (e: unknown) {
     log({ event: "report_failed", error: e instanceof Error ? e.message : "unknown" });
+    return { again: true };
   }
 }
 
@@ -142,6 +152,8 @@ type Carrying = {
   reportTo: (s: Step) => string | null;
   /** Called just before a step that was decided to run begins. */
   starting?: (s: Step) => void;
+  /** Called when a skipped step's report did not get through and is worth sending again. */
+  unsaid?: (s: Step) => void;
 };
 
 export async function carryOut(steps: readonly Step[], c: Carrying): Promise<void> {
@@ -155,7 +167,8 @@ export async function carryOut(steps: readonly Step[], c: Carrying): Promise<voi
       detail = `rule: ${s.rule}; ${r.detail}`;
     }
     log({ event: "step", incident: s.incident, action: s.action, target: s.target, rule: s.rule, status, detail });
-    await report(c.reportTo(s), c.key, { action: s.action, target: s.target, status, detail: detail?.slice(0, 500) ?? null, by: (c.name ?? "overwing-responder").slice(0, 80) });
+    const sent = await report(c.reportTo(s), c.key, { action: s.action, target: s.target, status, detail: detail?.slice(0, 500) ?? null, by: (c.name ?? "overwing-responder").slice(0, 80) });
+    if (sent.again && s.status === "skipped") c.unsaid?.(s);
   }
 }
 
@@ -228,7 +241,9 @@ export function serve(config: Config, env: { secret: string; key?: string; name?
     // Saved before the webhook is answered and before any command begins: what was decided is not decided again after a restart.
     persist();
     queue = queue
-      .then(() => carryOut(steps, { config, key: env.key, name: env.name, env: commandEnvironment, reportTo: (s) => reportTo ?? reportUrl(config, s.incident), starting }))
+      // A line said once for a target (an approved action below the bar) is said again at the next webhook if its
+      // report did not get through: it is taken out of what was told.
+      .then(() => carryOut(steps, { config, key: env.key, name: env.name, env: commandEnvironment, reportTo: (s) => reportTo ?? reportUrl(config, s.incident), starting, unsaid: (s) => void memory.told?.delete(keyOf(s)) }))
       .catch((e: unknown) => log({ event: "error", error: why(e) }));
   };
   /** Runs what waited for the hourly cap and now has room, oldest first. */
@@ -323,7 +338,7 @@ async function main(argv: string[]): Promise<number> {
     // An empty memory, and nothing written: this shows what the config makes of a webhook, not what was done before.
     const p = plan(saved, { ...config, dry_run: true }, newMemory(), Date.now());
     if (!p.ok) throw new Error(p.error);
-    if (p.steps.length === 0) process.stdout.write("Nothing to do: the webhook asks for no response, or the incident is below min_severity.\n");
+    if (p.steps.length === 0) process.stdout.write("Nothing to do: the webhook asks for no response, or the incident is below min_severity and nothing in it was approved.\n");
     for (const s of p.steps) process.stdout.write(s.status === "skipped" ? `skip  ${s.action} ${s.target}: ${s.reason}\n` : `would run  [${s.rule}]  ${JSON.stringify(s.argv)}\n`);
     return 0;
   }

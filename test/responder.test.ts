@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadState, saveState, serve, type Serving } from "../src/cli.ts";
-import { NOTICE_REMEMBER_MS, NOTICE_TYPES, commandEnv, drain, keyOf, newMemory, newNoticeMemory, noticeArgv, noticeStep, plan, readConfig, readWebhook, reportOrigin, verifySignature, type Config, type Memory, type Notice } from "../src/responder.ts";
+import { NOTICE_REMEMBER_MS, NOTICE_TYPES, TOLD_MAX, bars, commandEnv, drain, keyOf, newMemory, newNoticeMemory, noticeArgv, noticeStep, plan, readConfig, readState, readWebhook, reportOrigin, verifySignature, writeState, type Config, type Memory, type Notice } from "../src/responder.ts";
 
 // Made up, like every other secret in this file.
 const SECRET = "made-up-webhook-secret";
@@ -139,6 +139,25 @@ describe("responder: the config", () => {
     assert.deepEqual(commandEnv({ pass_env: ["OVERWING_API_KEY", "OVERWING_WEBHOOK_SECRET"] }, env), { PATH: "/usr/bin:/bin", HOME: "/home/responder", TZ: "UTC" });
   });
 
+  it("holds an approved action to min_severity unless told otherwise, and never to more", () => {
+    const value = (over: Record<string, unknown>): Config => {
+      const c = readConfig({ rules: [], ...over });
+      if (!c.ok) throw new Error(c.error);
+      return c.value;
+    };
+    assert.equal(value({}).approved_min_severity, "critical");
+    assert.equal(value({ min_severity: "high" }).approved_min_severity, "high", "it follows min_severity when it is not set");
+    for (const approved of ["low", "medium", "high", "critical"]) assert.equal(value({ approved_min_severity: approved }).approved_min_severity, approved);
+    assert.equal(value({ min_severity: "high", approved_min_severity: "medium" }).approved_min_severity, "medium");
+    // Never above min_severity, and nothing that is not one of the four words.
+    const refused = readConfig({ rules: [], min_severity: "high", approved_min_severity: "critical" });
+    assert.ok(!refused.ok && /cannot be above min_severity/.test(refused.error));
+    for (const bad of ["Critical", "none", "", "toString", "constructor", "__proto__", 2, null, true, ["low"]]) {
+      const c = readConfig({ rules: [], approved_min_severity: bad });
+      assert.ok(!c.ok && /approved_min_severity must be/.test(c.error), JSON.stringify(bad));
+    }
+  });
+
   it("refuses a rule whose detectors are not a list of names", () => {
     const rule = { name: "r", action: "revoke_identity", match: ".+", run: ["true"] };
     assert.equal(readConfig({ rules: [{ ...rule, detectors: ["decoy_touch"] }] }).ok, true);
@@ -147,7 +166,9 @@ describe("responder: the config", () => {
 
   it("ships a sample config that is valid, names every field, and answers the sample webhook", async () => {
     const sample = JSON.parse(await readFile(new URL("../sample/config.example.json", import.meta.url), "utf8")) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(sample).sort(), ["allow_private_sources", "command_timeout_seconds", "dry_run", "listen", "max_actions_per_hour", "min_severity", "on_notice", "overwing_url", "pass_env", "protect", "rules", "state_file"]);
+    assert.deepEqual(Object.keys(sample).sort(), ["allow_private_sources", "approved_min_severity", "command_timeout_seconds", "dry_run", "listen", "max_actions_per_hour", "min_severity", "on_notice", "overwing_url", "pass_env", "protect", "rules", "state_file"]);
+    // The sample holds an approved action to the bar of any other: lowering it is a choice, not what copying the sample does.
+    assert.equal(sample.approved_min_severity, sample.min_severity);
     const c = readConfig(sample);
     assert.ok(c.ok, c.ok ? "" : c.error);
     assert.ok(c.value.rules.some((r) => r.action === "revoke_identity" && r.detectors?.join() === "decoy_touch"), "a revoke_identity rule limited to decoy_touch");
@@ -177,6 +198,163 @@ describe("responder: the plan", () => {
     assert.ok(allowed.ok && allowed.steps.length === 3);
     assert.equal(plan({ type: "evaluation.completed", data: { id: "x" } }, config(), newMemory(), Date.now()).ok, false);
     assert.equal(plan(webhook({ id: "not-an-incident" }), config(), newMemory(), Date.now()).ok, false);
+  });
+
+  it("acts on an approved action below min_severity only where the config says so, and on nothing else in that webhook", () => {
+    const BUILD = user("build-runner");
+    // A sweep alone is medium. One identity was approved; another is in an action nobody approved; an address was approved too.
+    const medium = (severity: unknown = "medium"): Record<string, unknown> =>
+      webhook(
+        { severity },
+        {
+          requested: true,
+          actions: [
+            { action: "revoke_identity", surface: null, actors: [USER], reason: "r", detectors: ["sweep"], approved: true },
+            { action: "revoke_identity", surface: null, actors: [BUILD], reason: "r", detectors: ["sweep"] },
+            { action: "block_source", surface: null, actors: ["ip:203.0.113.7"], reason: "r", approved: true },
+          ],
+          report_to: `https://overwing.ai/api/v1/swarm/incidents/${INCIDENT}/responses`,
+        },
+      );
+    const steps = (c: Config, w = medium(), memory = newMemory()) => planned(plan(w, c, memory, Date.now())).steps.map((s) => [s.status, s.action, s.target, s.rule]);
+
+    // The bar lowered for approved actions: the two approved targets run, by the same rules. The unapproved one is not looked at.
+    assert.deepEqual(steps(config({ approved_min_severity: "medium" })), [["run", "revoke_identity", USER, "quarantine an IAM user"], ["run", "block_source", "ip:203.0.113.7", "block an address"]]);
+    assert.deepEqual(steps(config({ approved_min_severity: "low" })), [["run", "revoke_identity", USER, "quarantine an IAM user"], ["run", "block_source", "ip:203.0.113.7", "block an address"]]);
+    // dry_run is still dry_run.
+    assert.deepEqual(steps(config({ approved_min_severity: "medium", dry_run: true })).map((s) => s[0]), ["dry_run", "dry_run"]);
+
+    // Not lowered, which is every config written before approvals existed: nothing runs. The two approved targets are
+    // reported as skipped, with the reason; the unapproved one is not mentioned, as it never was.
+    const kept = planned(plan(medium(), config(), newMemory(), Date.now()));
+    assert.deepEqual(kept.steps.map((s) => [s.status, s.target, s.argv]), [["skipped", USER, null], ["skipped", "ip:203.0.113.7", null]]);
+    assert.match(kept.steps[0]!.reason!, /^approved, and not acted on: the incident is medium, and this responder acts on an approved action from critical \(approved_min_severity in its config\)$/);
+    assert.equal(kept.reportTo, `https://overwing.ai/api/v1/swarm/incidents/${INCIDENT}/responses`);
+    // Lowered, but not far enough for this incident: the same.
+    assert.deepEqual(steps(config({ min_severity: "high", approved_min_severity: "high" })).map((s) => s[0]), ["skipped", "skipped"]);
+    assert.deepEqual(steps(config({ approved_min_severity: "high" }), medium("low")).map((s) => s[0]), ["skipped", "skipped"]);
+    assert.deepEqual(steps(config({ approved_min_severity: "medium" }), medium("low")).map((s) => s[0]), ["skipped", "skipped"]);
+    // A severity that cannot be read counts as the lowest: acted on only where the bar for approved actions is the lowest.
+    assert.deepEqual(steps(config({ approved_min_severity: "medium" }), medium("toString")).map((s) => s[0]), ["skipped", "skipped"]);
+    assert.deepEqual(steps(config({ approved_min_severity: "low" }), medium("toString")).map((s) => s[0]), ["run", "run"]);
+
+    // Said once for a target while the responder runs: a webhook that repeats does not fill the incident's reports.
+    const memory = newMemory();
+    assert.equal(planned(plan(medium(), config(), memory, Date.now())).steps.length, 2);
+    assert.equal(planned(plan(medium(), config(), memory, Date.now())).steps.length, 0);
+    assert.equal(memory.done.size, 0, "nothing was acted on, so nothing is remembered as done");
+    // And it is not in the state file: after a restart it is said once more.
+    assert.deepEqual(Object.keys(writeState(memory)).sort(), ["done", "pending", "times", "version"]);
+    assert.deepEqual(writeState(memory), { version: 1, done: [], times: [], pending: [] });
+
+    // At or above min_severity an approved action is an action like any other.
+    assert.deepEqual(steps(config(), medium("critical")).map((s) => [s[0], s[2]]), [["run", USER], ["run", BUILD], ["run", "ip:203.0.113.7"]]);
+  });
+
+  it("counts as approved only an action marked exactly true, and holds it to every other limit", () => {
+    const one = (approved: unknown, more: Record<string, unknown> = {}): Record<string, unknown> => webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [USER], reason: "r", detectors: ["sweep"], approved, ...more }], report_to: "" });
+    const low = config({ approved_min_severity: "low" });
+    assert.equal(planned(plan(one(true), low, newMemory(), Date.now())).steps[0]?.status, "run");
+    // Anything else is not an approval, and below the bar nothing is planned for it at all.
+    for (const notYes of ["true", 1, "yes", {}, [], [true], null, undefined, false, { by: "user:1" }]) assert.deepEqual(planned(plan(one(notYes), low, newMemory(), Date.now())).steps, [], JSON.stringify(notYes));
+    // A word beside the action, on the response or on the incident, approves nothing.
+    const beside = webhook({ severity: "medium", approved: true }, { requested: true, approved: true, actions: [{ action: "revoke_identity", surface: null, actors: [USER], reason: "r" }], report_to: "" });
+    assert.deepEqual(planned(plan(beside, low, newMemory(), Date.now())).steps, []);
+    // Nothing is planned when Overwing did not ask, approved or not.
+    assert.deepEqual(planned(plan(webhook({ severity: "medium" }, { requested: false, actions: [{ action: "revoke_identity", surface: null, actors: [USER], reason: "r", approved: true }] }), low, newMemory(), Date.now())).steps, []);
+
+    // Protected, not a plain name, no rule, a rule for other detectors: an approval changes none of these.
+    const status = (c: Config, w: Record<string, unknown>) => planned(plan(w, c, newMemory(), Date.now())).steps.map((s) => [s.status, s.reason]);
+    assert.deepEqual(status(config({ approved_min_severity: "low", protect: ["arn:aws:iam::\\d{12}:user/svc-.*"] }), one(true)), [["skipped", "protected by this responder's config"]]);
+    assert.deepEqual(status(low, webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: ["--force"], reason: "r", approved: true }], report_to: "" })), [["skipped", "the target is not a plain name"]]);
+    assert.deepEqual(status(low, webhook({ severity: "medium" }, { requested: true, actions: [{ action: "rotate_secrets", surface: "ci-secrets", reason: "r", approved: true }], report_to: "" })), [["skipped", "no rule in this responder's config matches"]]);
+    const decoyOnly = config({ approved_min_severity: "low", rules: [{ name: "decoys only", action: "revoke_identity", detectors: ["decoy_touch"], match: "arn:aws:iam::\\d{12}:user/([A-Za-z0-9+=,.@_-]{1,64})", run: ["aws", "iam", "delete-login-profile", "--user-name", "{1}"] }] });
+    assert.deepEqual(status(decoyOnly, one(true)), [["skipped", "no rule in this responder's config matches"]]);
+    // Once for an incident, and under the hourly cap, like any other.
+    const memory = newMemory();
+    assert.equal(planned(plan(one(true), low, memory, Date.now())).steps.length, 1);
+    assert.equal(planned(plan(one(true), low, memory, Date.now())).steps.length, 0);
+    const capped = planned(plan(webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [user("a"), user("b")], reason: "r", approved: true }], report_to: "" }), config({ approved_min_severity: "low", max_actions_per_hour: 1 }), newMemory(), Date.now()));
+    assert.deepEqual(capped.steps.map((s) => s.status), ["run", "skipped"]);
+    assert.match(capped.steps[1]!.reason!, /cap of 1 actions an hour; queued/);
+  });
+
+  it("below the bar acts on the entry that is approved and on no other, whatever the others are marked", () => {
+    const BUILD = user("build-runner");
+    const low = config({ approved_min_severity: "low" });
+    // Beside a real approval, an entry marked with anything but true is still not approved. (Alone, the webhook would
+    // be answered before its entries were looked at: this is the entry's own gate.)
+    for (const notYes of ["true", 1, "yes", {}, [], [true], null, undefined, false, { by: "user:1" }]) {
+      const mixed = webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [BUILD], reason: "r", approved: notYes }, { action: "revoke_identity", surface: null, actors: [USER], reason: "r", approved: true }], report_to: "" });
+      assert.deepEqual(planned(plan(mixed, low, newMemory(), Date.now())).steps.map((s) => [s.status, s.target]), [["run", USER]], JSON.stringify(notYes));
+      // In the other order too.
+      const turned = webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [USER], reason: "r", approved: true }, { action: "revoke_identity", surface: null, actors: [BUILD], reason: "r", approved: notYes }], report_to: "" });
+      assert.deepEqual(planned(plan(turned, low, newMemory(), Date.now())).steps.map((s) => [s.status, s.target]), [["run", USER]], JSON.stringify(notYes));
+    }
+    // The same name in an approved entry and in one that is not: acted on once, as approved.
+    const twice = webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [USER], reason: "r" }, { action: "revoke_identity", surface: null, actors: [USER], reason: "r", approved: true }], report_to: "" });
+    assert.deepEqual(planned(plan(twice, low, newMemory(), Date.now())).steps.map((s) => [s.status, s.target, s.approved]), [["run", USER, true]]);
+  });
+
+  it("says once, for each target of each incident, that an approved action was below the bar, and forgets that for nothing else", () => {
+    const one = (incident: string, severity: unknown = "medium"): Record<string, unknown> => webhook({ id: incident, severity }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [USER], reason: "r", approved: true }], report_to: "" });
+    const memory = newMemory();
+    const usual = config();
+    // The same name on two incidents is said for each.
+    assert.equal(planned(plan(one(INCIDENT), usual, memory, Date.now())).steps.length, 1);
+    assert.equal(planned(plan(one(OTHER_INCIDENT), usual, memory, Date.now())).steps.length, 1);
+    assert.equal(planned(plan(one(INCIDENT), usual, memory, Date.now())).steps.length, 0);
+    assert.deepEqual([...memory.told!].sort(), [keyOf({ incident: INCIDENT, action: "revoke_identity", target: USER }), keyOf({ incident: OTHER_INCIDENT, action: "revoke_identity", target: USER })].sort());
+    // Having been told of it below the bar does not keep it from being acted on once the incident is above it.
+    assert.deepEqual(planned(plan(one(INCIDENT, "critical"), usual, memory, Date.now())).steps.map((s) => s.status), ["run"]);
+    // A severity that cannot be read is said to be that, not called low.
+    const unread = planned(plan(one(INCIDENT, "CRITICAL"), usual, newMemory(), Date.now())).steps[0]!;
+    assert.equal(unread.reason, "approved, and not acted on: the incident's severity is not one this responder knows, which counts as the lowest, and this responder acts on an approved action from critical (approved_min_severity in its config)");
+    // The set is bounded, and a full one is not emptied by a name already in it: that name is not said again.
+    const full = newMemory();
+    full.told = new Set(Array.from({ length: TOLD_MAX - 1 }, (_, n) => `filler-${n}`));
+    assert.equal(planned(plan(one(INCIDENT), usual, full, Date.now())).steps.length, 1);
+    assert.equal(full.told.size, TOLD_MAX);
+    assert.equal(planned(plan(one(INCIDENT), usual, full, Date.now())).steps.length, 0, "already told: not said again, and the set is left as it is");
+    assert.equal(full.told.size, TOLD_MAX);
+    // Something new, with the set full: it starts again, holding the new name.
+    assert.equal(planned(plan(one(OTHER_INCIDENT), usual, full, Date.now())).steps.length, 1);
+    assert.equal(full.told.size, 1);
+  });
+
+  it("holds a config that does not say, or says what is no severity, to the highest bar", () => {
+    assert.deepEqual(bars({ min_severity: "critical", approved_min_severity: "medium" }), { unapproved: 3, approved: 1 });
+    assert.deepEqual(bars({ min_severity: "high" }), { unapproved: 2, approved: 2 });
+    assert.deepEqual(bars({}), { unapproved: 3, approved: 3 });
+    for (const not of ["toString", "constructor", "__proto__", "", "LOW", 0, null, undefined, {}, ["low"]]) {
+      assert.deepEqual(bars({ min_severity: "high", approved_min_severity: not }), { unapproved: 2, approved: 2 }, JSON.stringify(not));
+      assert.deepEqual(bars({ min_severity: not, approved_min_severity: "low" }), { unapproved: 3, approved: 0 }, JSON.stringify(not));
+    }
+    // Never above the bar for what nobody approved, even in a config no reader made.
+    assert.deepEqual(bars({ min_severity: "high", approved_min_severity: "critical" }), { unapproved: 2, approved: 2 });
+    // A config built by hand without the field is not thereby one that acts on everything approved.
+    const approved = webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [USER], reason: "r", approved: true }], report_to: "" });
+    const { approved_min_severity: _gone, ...without } = config();
+    void _gone;
+    assert.deepEqual(planned(plan(approved, without as Config, newMemory(), Date.now())).steps.map((s) => s.status), ["skipped"]);
+  });
+
+  it("ships a sample of an approved action, which the sample config leaves alone, with the bar lowered too until a rule answers it", async () => {
+    const sample: unknown = JSON.parse(await readFile(new URL("../sample/webhook.approved.example.json", import.meta.url), "utf8"));
+    const raw = JSON.parse(await readFile(new URL("../sample/config.example.json", import.meta.url), "utf8")) as Record<string, unknown>;
+    const usual = readConfig(raw);
+    assert.ok(usual.ok);
+    const kept = planned(plan(sample, usual.value, newMemory(), Date.now()));
+    assert.deepEqual(kept.steps.map((s) => [s.status, s.target]), [["skipped", USER]]);
+    assert.match(kept.steps[0]!.reason!, /^approved, and not acted on: the incident is medium/);
+    // The sample's own rules answer what a touched decoy found, and this approval is of a sweep: lowering the bar lets
+    // the action be looked at, and no rule of the sample's answers it. The README says so.
+    const lowered = readConfig({ ...raw, approved_min_severity: "medium" });
+    assert.ok(lowered.ok);
+    assert.deepEqual(planned(plan(sample, lowered.value, newMemory(), Date.now())).steps.map((s) => [s.status, s.target, s.reason]), [["skipped", USER, "no rule in this responder's config matches"]]);
+    // With a rule that answers a sweep's identity, it is acted on.
+    const acted = planned(plan(sample, config({ approved_min_severity: "medium", dry_run: true }), newMemory(), Date.now()));
+    assert.deepEqual(acted.steps.map((s) => [s.status, s.target, s.rule]), [["dry_run", USER, "quarantine an IAM user"]]);
   });
 
   it("takes a severity it does not know as the lowest, even one named like something every object has", () => {
@@ -423,6 +601,67 @@ describe("responder: the queue behind the hourly cap", () => {
     assert.deepEqual(memory.pending, []);
   });
 
+  it("holds a queued step to the severity the config acts from when it runs, for an approved action and for any other", () => {
+    const t = Date.now();
+    const users = [user("a"), user("b"), user("c")];
+    const approved = webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: users, reason: "r", approved: true }], report_to: "" });
+    // The bar lowered, one action an hour: the first runs, two wait.
+    const lowered = config({ approved_min_severity: "medium", max_actions_per_hour: 1 });
+    const memory = newMemory();
+    assert.deepEqual(planned(plan(approved, lowered, memory, t)).steps.map((s) => s.status), ["run", "skipped", "skipped"]);
+    assert.deepEqual(memory.pending.map((a) => [a.target, a.severity, a.approved]), [[users[1], "medium", true], [users[2], "medium", true]]);
+    // The bar is taken back (and the responder restarted: the queue is read from the state file). What waits is not run.
+    const restarted = readState(JSON.parse(JSON.stringify(writeState(memory))));
+    assert.ok(restarted.ok);
+    const raised = config({ max_actions_per_hour: 1 });
+    const drained = drain(raised, restarted.value, t + HOUR + 1);
+    assert.deepEqual(drained.map((s) => [s.target, s.status]), [[users[1], "skipped"], [users[2], "skipped"]]);
+    assert.equal(drained[0]!.reason, "queued when this responder's config acted on an approved action of severity medium, which it no longer does: not run");
+    assert.deepEqual(restarted.value.pending, []);
+    // Left lowered, it runs, one an hour.
+    assert.deepEqual(drain(lowered, memory, t + HOUR + 1).map((s) => [s.target, s.status]), [[users[1], "run"]]);
+
+    // The same for what nobody approved: queued on a high incident while the config acted from high, then held to critical.
+    const high = webhook({ severity: "high" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: users, reason: "r" }], report_to: "" });
+    const fromHigh = config({ min_severity: "high", max_actions_per_hour: 1 });
+    const second = newMemory();
+    planned(plan(high, fromHigh, second, t));
+    assert.deepEqual(second.pending.map((a) => [a.severity, a.approved]), [["high", false], ["high", false]]);
+    const held = drain(config({ max_actions_per_hour: 1 }), second, t + HOUR + 1);
+    assert.deepEqual(held.map((s) => s.status), ["skipped", "skipped"]);
+    assert.equal(held[0]!.reason, "queued when this responder's config acted on an incident of severity high, which it no longer does: not run");
+
+    // A step an earlier release queued says nothing of its severity: it is held to what that release held it to.
+    const old = newMemory();
+    old.pending.push({ incident: INCIDENT, action: "revoke_identity", target: users[0]!, detectors: null, at: t });
+    assert.deepEqual(drain(config(), old, t + 1).map((s) => s.status), ["run"]);
+
+    // Where the two bars differ, each queued step is held to its own: on a high incident, with the config now acting
+    // from critical and on an approved action from high, the approved step runs and the other does not.
+    const differing = config({ min_severity: "critical", approved_min_severity: "high", max_actions_per_hour: 5 });
+    const both = newMemory();
+    both.pending.push({ incident: INCIDENT, action: "revoke_identity", target: users[0]!, detectors: null, at: t, severity: "high", approved: false });
+    both.pending.push({ incident: INCIDENT, action: "revoke_identity", target: users[1]!, detectors: null, at: t + 1, severity: "high", approved: true });
+    // And one that says its severity and not whether it was approved (a state file somebody edited) is not taken as approved.
+    both.pending.push({ incident: INCIDENT, action: "revoke_identity", target: users[2]!, detectors: null, at: t + 2, severity: "high" });
+    assert.deepEqual(drain(differing, both, t + 10).map((s) => [s.target, s.status]), [[users[0], "skipped"], [users[1], "run"], [users[2], "skipped"]]);
+  });
+
+  it("records an action as approved only when it is marked exactly true, above the bar as below it", () => {
+    for (const [mark, approved] of [[true, true], ["true", false], [1, false], [{}, false], [undefined, false], [false, false]] as const) {
+      const p = planned(plan(webhook({ severity: "critical" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [USER], reason: "r", approved: mark }], report_to: "" }), config(), newMemory(), Date.now()));
+      assert.deepEqual(p.steps.map((s) => [s.status, s.severity, s.approved]), [["run", "critical", approved]], JSON.stringify(mark));
+    }
+  });
+
+  it("reads the severity and the approval of a queued step only as what they are", () => {
+    const entry = { incident: INCIDENT, action: "revoke_identity", target: USER, detectors: null, at: 5 };
+    const state = (more: Record<string, unknown>) => readState({ version: 1, done: [], times: [], pending: [{ ...entry, ...more }] });
+    assert.ok(state({}).ok);
+    assert.ok(state({ severity: "medium", approved: true }).ok);
+    for (const bad of [{ severity: "toString" }, { severity: "MEDIUM" }, { severity: 2 }, { severity: null }, { approved: "true" }, { approved: 1 }, { approved: null }]) assert.equal(state(bad).ok, false, JSON.stringify(bad));
+  });
+
   it("stops queueing when the queue is full", () => {
     const c = config({ max_actions_per_hour: 1, rules: [{ name: "block", action: "block_source", match: "ip:(.+)", run: ["/usr/local/bin/block-ip", "{1}"] }] });
     const memory = newMemory();
@@ -458,7 +697,7 @@ describe("responder: the state file", () => {
       const back = loadState(file);
       assert.deepEqual([...back.done], [[keyOf({ incident: INCIDENT, action: "block_source", target: "ip:198.51.100.1" }), t], [keyOf({ incident: INCIDENT, action: "block_source", target: "ip:198.51.100.2" }), t]]);
       assert.deepEqual(back.times, [t, t]);
-      assert.deepEqual(back.pending, [{ incident: INCIDENT, action: "block_source", target: "ip:198.51.100.3", detectors: ["decoy_credential"], at: t }]);
+      assert.deepEqual(back.pending, [{ incident: INCIDENT, action: "block_source", target: "ip:198.51.100.3", detectors: ["decoy_credential"], at: t, severity: "critical", approved: false }]);
       // What was read back is what the responder knew: the webhook again leads to nothing, and the queue is run later.
       assert.deepEqual(planned(plan(webhook({}, three), c, back, t + 1000)).steps, []);
       assert.deepEqual(drain(c, back, t + HOUR + 1).map((s) => [s.target, s.status]), [["ip:198.51.100.3", "run"]]);
@@ -479,7 +718,11 @@ describe("responder: the state file", () => {
       edited.pending[0] = { ...edited.pending[0], rule: "theirs", argv: ["/bin/sh", "-c", "id"], run: ["/bin/sh", "-c", "id"], status: "run" };
       await writeFile(file, JSON.stringify(edited));
       const back = loadState(file);
-      assert.deepEqual(back.pending, [{ incident: INCIDENT, action: "block_source", target: "ip:198.51.100.3", detectors: ["decoy_credential"], at: t }]);
+      assert.deepEqual(back.pending, [{ incident: INCIDENT, action: "block_source", target: "ip:198.51.100.3", detectors: ["decoy_credential"], at: t, severity: "critical", approved: false }]);
+      // The file holds what was asked, with the severity and whether it was approved, and nothing else: no field of another name.
+      const written = JSON.parse(text) as Record<string, unknown> & { pending: Record<string, unknown>[] };
+      assert.deepEqual(Object.keys(written).sort(), ["done", "pending", "times", "version"]);
+      assert.deepEqual(Object.keys(written.pending[0]!).sort(), ["action", "approved", "at", "detectors", "incident", "severity", "target"]);
       assert.deepEqual(drain(c, back, t + HOUR + 1).map((s) => [s.rule, s.argv]), [["block an address", ["/usr/local/bin/block-ip", "198.51.100.3/32", "--reason=ip:198.51.100.3"]]]);
     }));
 
@@ -601,8 +844,14 @@ async function start(c: Config, memory: Memory = newMemory(), serving: Serving =
 }
 
 const post = (url: string, body: string, signature: string = sign(body)): Promise<Response> => fetch(url, { method: "POST", body, headers: { "X-Overwing-Signature": signature } });
+/** Waits for `done` to come true, and fails where it stood if it never does: a wait that gave up quietly let the test fail later, somewhere else, for what looked like another reason. */
 const until = async (done: () => boolean | Promise<boolean>, ms = 10_000): Promise<void> => {
-  for (let waited = 0; waited < ms && !(await done()); waited += 20) await new Promise((r) => setTimeout(r, 20));
+  for (let waited = 0; waited < ms; waited += 20) {
+    if (await done()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  if (await done()) return;
+  throw new Error(`Waited ${ms} ms and it did not happen: ${String(done)}`);
 };
 const text = (file: string): Promise<string> => readFile(file, "utf8").catch(() => "");
 /** Stands in for a real command: adds its last argument to a file as a line, with no shell anywhere. */
@@ -933,6 +1182,114 @@ describe("responder: end to end", () => {
   });
 });
 
+describe("responder: an approved action, end to end", () => {
+  const approvedWebhook = (): string => JSON.stringify(webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [USER], reason: "r", detectors: ["sweep"], approved: true }, { action: "revoke_identity", surface: null, actors: [user("build-runner")], reason: "r", detectors: ["sweep"] }], report_to: "" }));
+
+  it("with the bar lowered runs the rule's command for the approved target, and for nothing else in the webhook", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "responder-approved-"));
+    const overwing = await overwingStub();
+    const marker = join(dir, "ran.txt");
+    const responder = await start(config({ overwing_url: overwing.url, listen: { host: "127.0.0.1", port: 0 }, state_file: null, approved_min_severity: "medium", rules: [{ name: "mark", action: "revoke_identity", match: "arn:aws:iam::\\d{12}:user/(.+)", run: [process.execPath, "-e", "require('fs').appendFileSync(process.argv[1], process.argv[2] + '\\n')", marker, "{1}"] }] }));
+    try {
+      const answered = await post(responder.url, approvedWebhook());
+      assert.deepEqual([answered.status, await answered.json()], [202, { received: true, incident: INCIDENT, steps: 1 }]);
+      await until(() => overwing.reports.length === 1);
+      assert.equal(await readFile(marker, "utf8"), "svc-reports\n");
+      assert.deepEqual(overwing.reports.map((r) => [r.body.action, r.body.target, r.body.status]), [["revoke_identity", USER, "done"]]);
+    } finally {
+      await responder.stop();
+      await overwing.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("with a config that says nothing of approvals runs nothing, reports the skip once, and says it again if the report did not get through", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "responder-approved-"));
+    // A stand-in for Overwing that can be made to refuse.
+    const reports: Report[] = [];
+    let status = 201;
+    const overwing = createServer((req, res) => {
+      let text = "";
+      req.on("data", (c: Buffer) => (text += c.toString()));
+      req.on("end", () => {
+        reports.push({ auth: req.headers.authorization, path: req.url, body: JSON.parse(text) as Record<string, unknown> });
+        res.writeHead(status, { "Content-Type": "application/json" }).end("{}");
+      });
+    });
+    await new Promise<void>((r) => overwing.listen(0, "127.0.0.1", r));
+    overwing.unref();
+    const marker = join(dir, "ran.txt");
+    const memory = newMemory();
+    const responder = await start(config({ overwing_url: `http://127.0.0.1:${(overwing.address() as AddressInfo).port}`, listen: { host: "127.0.0.1", port: 0 }, state_file: null, rules: [{ name: "mark", action: "revoke_identity", match: "arn:aws:iam::\\d{12}:user/(.+)", run: [process.execPath, "-e", "require('fs').writeFileSync(process.argv[1], 'ran')", marker] }] }), memory);
+    try {
+      // Overwing cannot take the report: the line is not counted as said.
+      status = 503;
+      assert.equal((await post(responder.url, approvedWebhook())).status, 202);
+      await until(() => reports.length === 1 && (memory.told?.size ?? 0) === 0);
+      // The webhook again: said again, and this time it gets there.
+      status = 201;
+      assert.equal((await post(responder.url, approvedWebhook())).status, 202);
+      await until(() => reports.length === 2);
+      assert.deepEqual(reports.map((r) => [r.body.action, r.body.target, r.body.status]), [["revoke_identity", USER, "skipped"], ["revoke_identity", USER, "skipped"]]);
+      assert.match(String(reports[1]!.body.detail), /^approved, and not acted on: the incident is medium, and this responder acts on an approved action from critical/);
+      // And again: it has been said, so nothing more is reported. A refusal Overwing would give every time is not retried either.
+      const third = await post(responder.url, approvedWebhook());
+      assert.deepEqual(await third.json(), { received: true, incident: INCIDENT, steps: 0 });
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(reports.length, 2);
+      assert.deepEqual(await readdir(dir), [], "nothing was run");
+    } finally {
+      await responder.stop();
+      await new Promise((r) => overwing.close(r));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("responder: a report that did not get through", () => {
+  it("says a skipped line again only when its report could get through later, and only that line", async () => {
+    const BUILD = user("build-runner");
+    const body = JSON.stringify(webhook({ severity: "medium" }, { requested: true, actions: [{ action: "revoke_identity", surface: null, actors: [USER, BUILD], reason: "r", approved: true }], report_to: "" }));
+    const key = (target: string): string => keyOf({ incident: INCIDENT, action: "revoke_identity", target });
+    // How Overwing answers the report about one of the two targets, and whether that line is then said again.
+    for (const [how, again] of [[422, false], [404, false], [400, false], [429, true], [500, true], [503, true], ["hangs up", true]] as const) {
+      const reported: string[] = [];
+      let failing = true;
+      const overwing = createServer((req, res) => {
+        let text = "";
+        req.on("data", (c: Buffer) => (text += c.toString()));
+        req.on("end", () => {
+          const target = String((JSON.parse(text) as { target?: unknown }).target);
+          reported.push(target);
+          if (target !== BUILD || !failing) return void res.writeHead(201, { "Content-Type": "application/json" }).end("{}");
+          if (how === "hangs up") return void req.socket.destroy();
+          res.writeHead(how, { "Content-Type": "application/json" }).end("{}");
+        });
+      });
+      await new Promise<void>((r) => overwing.listen(0, "127.0.0.1", r));
+      overwing.unref();
+      const memory = newMemory();
+      const responder = await start(config({ overwing_url: `http://127.0.0.1:${(overwing.address() as AddressInfo).port}`, listen: { host: "127.0.0.1", port: 0 }, state_file: null }), memory);
+      try {
+        assert.equal((await post(responder.url, body)).status, 202);
+        await until(() => reported.length === 2 && (memory.told?.size ?? 0) === (again ? 1 : 2));
+        // The other target's line got through, and is still counted as said whatever became of this one.
+        assert.ok(memory.told!.has(key(USER)), String(how));
+        assert.equal(memory.told!.has(key(BUILD)), !again, String(how));
+        failing = false;
+        const next = (await (await post(responder.url, body)).json()) as { steps: number };
+        assert.equal(next.steps, again ? 1 : 0, String(how));
+        if (again) await until(() => reported.length === 3);
+        else await new Promise((r) => setTimeout(r, 100));
+        assert.deepEqual(reported, again ? [USER, BUILD, BUILD] : [USER, BUILD], String(how));
+      } finally {
+        await responder.stop();
+        await new Promise((r) => overwing.close(r));
+      }
+    }
+  });
+});
+
 describe("responder: the command line", () => {
   const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
   const cli = (args: string[], env: Record<string, string> = {}): Promise<{ code: number | string | null; stdout: string; stderr: string }> =>
@@ -948,6 +1305,24 @@ describe("responder: the command line", () => {
       await rm(dir, { recursive: true, force: true });
     }
   };
+
+  it("check says what an approved action is held to, and test says what a saved approval would lead to", async () => {
+    const sample = fileURLToPath(new URL("../sample/webhook.approved.example.json", import.meta.url));
+    await within(async (_dir, configFile) => {
+      const r = await cli(["check", "--config", configFile]);
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(r.stdout.includes("An action somebody approved on an incident is held to the same severity: approved_min_severity is not set lower. One below it is reported as skipped, once.\n"), r.stdout);
+      const t = await cli(["test", "--config", configFile, "--webhook", sample]);
+      assert.equal(t.code, 0, t.stderr);
+      assert.equal(t.stdout, `skip  revoke_identity ${USER}: approved, and not acted on: the incident is medium, and this responder acts on an approved action from critical (approved_min_severity in its config)\n`);
+    });
+    await within(async (_dir, configFile) => {
+      const r = await cli(["check", "--config", configFile]);
+      assert.ok(r.stdout.includes("An action somebody approved on an incident is acted on from severity medium (approved_min_severity), by the same rules, protect list and cap as any other.\n"), r.stdout);
+      const t = await cli(["test", "--config", configFile, "--webhook", sample]);
+      assert.equal(t.stdout, `would run  [disable]  ${JSON.stringify(["aws", "iam", "delete-login-profile", "--user-name", "svc-reports"])}\n`);
+    }, { approved_min_severity: "medium", rules: [{ name: "disable", action: "revoke_identity", match: "arn:aws:iam::\\d{12}:user/([A-Za-z0-9+=,.@_-]{1,64})", run: ["aws", "iam", "delete-login-profile", "--user-name", "{1}"] }] });
+  });
 
   it("check says where the memory is kept: beside the config by default, or nowhere, with what that costs", async () => {
     await within(async (dir, configFile) => {
@@ -1241,10 +1616,17 @@ describe("responder: Harrier's notices, end to end", () => {
         assert.deepEqual(given, [["--from", "harrier", "swarm.connector_quiet", `created_at=${CREATED}`, `connector=$(touch ${canary}); touch ${canary} #`, "last_delivery_at=2026-12-07T10:00:00.000Z", "quiet_for_hours=25", "quiet_after_hours=66.9", "note=--help"]]);
         assert.equal(await text(canary), "", "nothing read it as a command line");
         await assert.rejects(stat(canary));
+        // Each command's line is written when it finishes, after its notice's: wait for it before the next
+        // notice, so the log's order is the order the notices came in. On a slow machine it was not (CI).
+        const commands = (): number => lines.filter((l) => l.event === "notice_command").length;
+        await until(() => commands() >= 1);
         // The same signed request again, as a replay would send it: accepted, logged, and the command is not run again.
         assert.equal((await post(url, body)).status, 200);
+        await until(() => commands() >= 2);
         assert.equal((await post(url, JSON.stringify(notice("swarm.allowance")))).status, 200);
         await until(async () => (await text(ran)).trim().split("\n").length >= 2);
+        // The allowance's line too is written when its command has finished, which is after the command wrote its file.
+        await until(() => commands() >= 3);
         await settle();
         assert.equal((await text(ran)).trim().split("\n").length, 2, "once for the connector's notice, once for the allowance's");
         assert.deepEqual(lines.map((l) => [l.event, l.type, l.status ?? null]), [
@@ -1256,6 +1638,36 @@ describe("responder: Harrier's notices, end to end", () => {
           ["notice_command", "swarm.allowance", "done"],
         ]);
         assert.equal(lines[3]!.detail, "the same notice arrived in the last ten minutes: sent again, or replayed");
+        assert.equal(reports.length, 0);
+      });
+    }));
+
+  it("does not run on_notice a second time for a copy that arrives while the first is still running", () =>
+    withResponder({}, async ({ dir }) => {
+      const ran = join(dir, "notices.jsonl");
+      const release = join(dir, "release");
+      // A command that writes its line and then stays running until the test lets it go (or 20 seconds pass), so the copy
+      // below arrives while it runs, on any machine. The test above only ever sends a copy after the command is done.
+      const held = [process.execPath, "-e", "const fs = require('fs'); fs.appendFileSync(process.argv[1], 'ran\\n'); const began = Date.now(); const t = setInterval(() => (fs.existsSync(process.argv[2]) || Date.now() - began > 20000) && clearInterval(t), 20);", ran, release];
+      await withResponder({ on_notice: held }, async ({ url, lines, reports }) => {
+        const body = JSON.stringify(notice("swarm.connector_quiet"));
+        const statuses = (): unknown[] => lines.filter((l) => l.event === "notice_command").map((l) => l.status);
+        try {
+          assert.equal((await post(url, body)).status, 200);
+          await until(async () => (await text(ran)) === "ran\n");
+          assert.equal((await post(url, body)).status, 200);
+          await until(() => lines.filter((l) => l.event === "notice").length >= 2);
+          // Commands take turns, and a line is written at each one's turn: none yet, so the first is still running.
+          assert.deepEqual(statuses(), [], "the copy arrived while the first command had not finished");
+        } finally {
+          await writeFile(release, "");
+        }
+        await until(() => statuses().length >= 2);
+        await settle();
+        // Whether to run was decided when the copy arrived, not at its turn: it found the first one's mark.
+        assert.deepEqual(statuses(), ["done", "skipped"]);
+        assert.equal(await text(ran), "ran\n", "the command ran once");
+        assert.equal(lines.filter((l) => l.event === "notice").length, 2, "both copies are in the log");
         assert.equal(reports.length, 0);
       });
     }));
@@ -1326,9 +1738,12 @@ describe("responder: the command line, for a notice", () => {
 
   it("says the same version everywhere it says one", async () => {
     const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
-    assert.equal(pkg.version, "0.3.0");
+    assert.equal(pkg.version, "0.4.0");
     const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+    assert.match(readme, /\n## Changes in 0\.4\n/);
     assert.match(readme, /\n## Changes in 0\.3\n/);
+    assert.match(readme, /\n### An action somebody approved: `approved_min_severity`\n/);
+    assert.ok(readme.includes("| `approved_min_severity` | the same as `min_severity` |"));
     assert.match(readme, /\n## Harrier's other webhooks\n/);
     for (const type of NOTICE_TYPES) assert.ok(readme.includes(`| \`${type}\` |`), type);
     assert.match(readme, /A signed webhook of a type this version does not know is accepted the same way: answered `200`\s+and logged as `"event": "unknown_type"`\./);

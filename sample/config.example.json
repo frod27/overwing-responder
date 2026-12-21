@@ -3,6 +3,7 @@
   "overwing_url": "https://overwing.ai",
   "dry_run": true,
   "min_severity": "critical",
+  "approved_min_severity": "critical",
   "max_actions_per_hour": 10,
   "command_timeout_seconds": 30,
   "state_file": "overwing-responder-state.json",

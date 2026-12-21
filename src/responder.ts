@@ -11,6 +11,11 @@
  *   - a command is an argument list, never a shell line; a target can only fill an argument, and what
  *     it fills cannot turn that argument into an option;
  *   - an address is blocked only if it is one address, and not a private one unless the config says so;
+ *   - an action somebody approved on the incident (`approved: true`) is an action like any other: the same
+ *     rules, the same `protect` list, the same cap. The one thing an approval changes is the severity it
+ *     takes: `approved_min_severity`, which is `min_severity` unless the customer set it lower. So a
+ *     responder whose config says nothing about approvals does exactly what it did before they existed,
+ *     but for saying once, in its report, that it did not act on an approved action for being below the bar;
  *   - the same target is acted on once for an incident, however often the webhook repeats;
  *   - there is a cap on actions an hour (what is over it waits its turn, for a day at most), and
  *     `dry_run` is on until the customer turns it off.
@@ -48,6 +53,15 @@ export type Config = {
   /** On until turned off: the responder logs and reports what it would run, and runs nothing. */
   dry_run: boolean;
   min_severity: "high" | "critical";
+  /**
+   * From which severity an action somebody approved on the incident is acted on. Never above min_severity,
+   * and equal to it unless set: an approval then changes nothing about which incidents are acted on. Set
+   * lower, an approved action is acted on where an unapproved one is not: somebody in the customer's Overwing
+   * account (a person signed in, or a key of scope approve) said yes to that name on that incident, which
+   * is what the bar on severity stands in for when nobody has. The responder cannot check an approval: it
+   * sees a signed webhook that says there was one.
+   */
+  approved_min_severity: Severity;
   max_actions_per_hour: number;
   command_timeout_seconds: number;
   /** Regular expressions. A target that matches one, in full, is never acted on. */
@@ -67,7 +81,7 @@ export type Config = {
   rules: Rule[];
 };
 
-export const DEFAULTS = { listen: { host: "127.0.0.1", port: 8790 }, overwing_url: "https://overwing.ai", dry_run: true, min_severity: "critical" as const, max_actions_per_hour: 10, command_timeout_seconds: 30, protect: [] as string[], allow_private_sources: false, pass_env: [] as string[], state_file: "overwing-responder-state.json" as string | null, on_notice: null as string[] | null };
+export const DEFAULTS = { listen: { host: "127.0.0.1", port: 8790 }, overwing_url: "https://overwing.ai", dry_run: true, min_severity: "critical" as const, approved_min_severity: "critical" as Severity, max_actions_per_hour: 10, command_timeout_seconds: 30, protect: [] as string[], allow_private_sources: false, pass_env: [] as string[], state_file: "overwing-responder-state.json" as string | null, on_notice: null as string[] | null };
 /** No config can raise these. `queued` is how many steps may wait for the hourly cap at one time. */
 export const CEILINGS = { max_actions_per_hour: 100, command_timeout_seconds: 300, rules: 100, queued: 1000 };
 
@@ -103,7 +117,7 @@ const readDetectors = (v: unknown): string[] | null => (Array.isArray(v) && v.le
 
 export function readConfig(raw: unknown): Read<Config> {
   if (!isObject(raw)) return bad("The config must be an object.");
-  const known = ["listen", "overwing_url", "dry_run", "min_severity", "max_actions_per_hour", "command_timeout_seconds", "protect", "allow_private_sources", "pass_env", "state_file", "on_notice", "rules"];
+  const known = ["listen", "overwing_url", "dry_run", "min_severity", "approved_min_severity", "max_actions_per_hour", "command_timeout_seconds", "protect", "allow_private_sources", "pass_env", "state_file", "on_notice", "rules"];
   const extra = Object.keys(raw).find((k) => !known.includes(k));
   if (extra) return bad(`Unknown field: ${extra}.`);
   const c: Config = { ...DEFAULTS, listen: { ...DEFAULTS.listen }, protect: [], pass_env: [], rules: [] };
@@ -130,6 +144,15 @@ export function readConfig(raw: unknown): Read<Config> {
   if (raw.min_severity !== undefined) {
     if (raw.min_severity !== "high" && raw.min_severity !== "critical") return bad('min_severity must be "high" or "critical".');
     c.min_severity = raw.min_severity;
+  }
+  // Unless the config says otherwise, an approval changes nothing about which incidents are acted on.
+  c.approved_min_severity = c.min_severity;
+  if (raw.approved_min_severity !== undefined) {
+    // An own property only, as where a webhook's severity is read: "toString" is in every object, and is not a severity.
+    if (typeof raw.approved_min_severity !== "string" || !Object.hasOwn(SEVERITY, raw.approved_min_severity)) return bad('approved_min_severity must be "low", "medium", "high" or "critical".');
+    const approved = raw.approved_min_severity as Severity;
+    if (SEVERITY[approved] > SEVERITY[c.min_severity]) return bad("approved_min_severity cannot be above min_severity: an action somebody approved is never held to more than one nobody did.");
+    c.approved_min_severity = approved;
   }
   for (const k of ["max_actions_per_hour", "command_timeout_seconds"] as const) {
     if (raw[k] === undefined) continue;
@@ -241,7 +264,12 @@ export function verifySignature(secret: string, header: string | null | undefine
 }
 
 /** One thing a webhook asked for, and when. This is what waits in the queue and what the state file keeps: never a command. */
-export type Asked = { incident: string; action: ActionName; target: string; detectors: string[] | null; at: number };
+/**
+ * `severity` and `approved` say what the incident and the action were when it was asked: what `drain`
+ * holds a step that waited to, against the config of the moment it runs. A step kept by a release before
+ * 0.4.0 has neither, and is held to what that release held it to.
+ */
+export type Asked = { incident: string; action: ActionName; target: string; detectors: string[] | null; at: number; severity?: Severity; approved?: boolean };
 export type Step = Asked & { rule: string | null; argv: string[] | null; status: "run" | "dry_run" | "skipped"; reason: string | null };
 
 /**
@@ -249,8 +277,21 @@ export type Step = Asked & { rule: string | null; argv: string[] | null; status:
  * count against the hourly cap were decided (`times`), and what waits for the cap to have room (`pending`,
  * oldest first). cli.ts keeps it in the state file, so a restart does not forget it.
  */
-export type Memory = { done: Map<string, number>; times: number[]; pending: Asked[] };
+export type Memory = {
+  done: Map<string, number>;
+  times: number[];
+  pending: Asked[];
+  /**
+   * The approved targets this process has already said it will not act on for being below the bar. In the
+   * process only, never in the state file: after a restart each is said once more, which is how a changed
+   * config is heard of. It is what keeps a webhook that repeats from filling an incident's reports with
+   * the same line.
+   */
+  told?: Set<string>;
+};
 export const newMemory = (): Memory => ({ done: new Map(), times: [], pending: [] });
+/** The most approved targets remembered as told. Past it the set starts again: the worst that follows is a line said twice. */
+export const TOLD_MAX = 10_000;
 
 const INCIDENT = /^swi_[A-Za-z0-9_-]{20}$/;
 /** None of the three parts can hold a line break, so the key reads back into them. */
@@ -337,6 +378,19 @@ function command(compiled: Compiled, action: ActionName, target: string, detecto
   return { reason: "no rule in this responder's config matches" };
 }
 
+const SEVERITY_NAMES = Object.keys(SEVERITY) as Severity[];
+/**
+ * The two bars of a config, as numbers: the severity from which an action nobody approved is acted on,
+ * and the one from which an approved action is. Read so that a config which does not say, or says
+ * something that is no severity, is held to the highest: a missing word never lowers a bar. The bar for
+ * an approved action is never above the other, whatever the config holds.
+ */
+export function bars(config: { min_severity?: unknown; approved_min_severity?: unknown }): { unapproved: number; approved: number } {
+  const read = (v: unknown): number | null => (typeof v === "string" && Object.hasOwn(SEVERITY, v) ? SEVERITY[v as Severity] : null);
+  const unapproved = read(config.min_severity) ?? SEVERITY.critical;
+  return { unapproved, approved: Math.min(read(config.approved_min_severity) ?? unapproved, unapproved) };
+}
+
 /**
  * What to do about one webhook. Every target the webhook names gets a step: to run, or skipped with the
  * reason. `memory` is updated for the steps that will run, so calling this is deciding to run them. A step
@@ -353,8 +407,15 @@ export function plan(webhook: unknown, config: Config, memory: Memory, nowMs: nu
   // Overwing asks only when the account switched the response step on. No request, nothing to do.
   if (!response || response.requested !== true || !Array.isArray(response.actions)) return { ok: true, incident, reportTo: null, steps: [] };
   // An own property only: "toString" is in every object, and is not a severity.
-  const severity = typeof d.severity === "string" && Object.hasOwn(SEVERITY, d.severity) ? (d.severity as Severity) : "low";
-  if (SEVERITY[severity] < SEVERITY[config.min_severity]) return { ok: true, incident, reportTo: null, steps: [] };
+  const known = typeof d.severity === "string" && Object.hasOwn(SEVERITY, d.severity);
+  const severity: Severity = known ? (d.severity as Severity) : "low";
+  const bar = bars(config);
+  // Below the bar, nothing is looked at but what somebody approved on the incident: exactly `approved: true`, and
+  // nothing that merely reads as yes. With nothing approved, this is the answer it always was.
+  const belowBar = SEVERITY[severity] < bar.unapproved;
+  if (belowBar && !response.actions.some((a) => isObject(a) && a.approved === true)) return { ok: true, incident, reportTo: null, steps: [] };
+  // And an approved action has a bar of its own, which is the same one unless the config set it lower.
+  const belowApprovedBar = SEVERITY[severity] < bar.approved;
 
   // A report goes to Overwing's own address and nowhere else, whatever the webhook says.
   const own = reportUrl(config, incident);
@@ -368,12 +429,26 @@ export function plan(webhook: unknown, config: Config, memory: Memory, nowMs: nu
   for (const a of response.actions) {
     if (!isObject(a) || !(ACTIONS as readonly unknown[]).includes(a.action)) continue;
     const action = a.action as ActionName;
+    // Below the bar, what nobody approved is not looked at, as it never was.
+    if (belowBar && a.approved !== true) continue;
     const detectors = readDetectors(a.detectors);
     const targets = Array.isArray(a.actors) && a.actors.length ? a.actors : typeof a.surface === "string" ? [a.surface] : [];
     for (const target of targets.slice(0, 200)) {
       if (typeof target !== "string") continue;
-      const asked: Asked = { incident, action, target: target.slice(0, 300), detectors, at: nowMs };
+      const asked: Asked = { incident, action, target: target.slice(0, 300), detectors, at: nowMs, severity, approved: a.approved === true };
       const skip = (reason: string): void => void steps.push({ ...asked, rule: null, argv: null, status: "skipped", reason });
+      if (belowBar && belowApprovedBar) {
+        // Approved, and still below the bar this responder holds an approved action to. Not acted on, and said so
+        // once for the target: a person who approved it must be able to see that nothing was done, and why.
+        const told = (memory.told ??= new Set());
+        if (!told.has(keyOf(asked))) {
+          // Past its bound the set starts again, and only when something new is to be added to it.
+          if (told.size >= TOLD_MAX) told.clear();
+          told.add(keyOf(asked));
+          skip(`approved, and not acted on: ${known ? `the incident is ${severity}` : "the incident's severity is not one this responder knows, which counts as the lowest"}, and this responder acts on an approved action from ${SEVERITY_NAMES[bar.approved]} (approved_min_severity in its config)`);
+        }
+        continue;
+      }
       const refused = refuse(config, compiled, action, target);
       if (refused) { skip(refused); continue; }
       // Once for an incident: a target that was acted on, or waits to be, is not looked at again, whichever rule would answer now.
@@ -399,12 +474,14 @@ export function plan(webhook: unknown, config: Config, memory: Memory, nowMs: nu
 
 /**
  * The queued steps that are decided now, oldest first: to run because the hourly cap has room, or skipped
- * because they waited more than 24 hours or the config no longer allows them. The others stay queued. As
+ * because they waited more than 24 hours or the config no longer allows them (its rules, its `protect`
+ * list, and the severity it acts from, for an approved action and for any other). The others stay queued. As
  * with `plan`, `memory` is updated for the steps that will run.
  */
 export function drain(config: Config, memory: Memory, nowMs: number): Step[] {
   memory.times = memory.times.filter((t) => t > nowMs - HOUR);
   const compiled = compile(config);
+  const bar = bars(config);
   const steps: Step[] = [];
   const waiting: Asked[] = [];
   const seen = new Set<string>();
@@ -414,6 +491,12 @@ export function drain(config: Config, memory: Memory, nowMs: number): Step[] {
     seen.add(key);
     const skip = (reason: string): void => void steps.push({ ...asked, rule: null, argv: null, status: "skipped", reason });
     if (nowMs - asked.at > QUEUE_MS) { skip("queued for more than 24 hours behind this responder's hourly cap: not run"); continue; }
+    // The bars on severity are the config's of this moment too: a step that was let in under a lower bar is not run
+    // once the bar has been raised. One kept by an earlier release says nothing of its severity, and is not asked.
+    if (asked.severity !== undefined && SEVERITY[asked.severity] < (asked.approved === true ? bar.approved : bar.unapproved)) {
+      skip(`queued when this responder's config acted on ${asked.approved === true ? "an approved action" : "an incident"} of severity ${asked.severity}, which it no longer does: not run`);
+      continue;
+    }
     const refused = refuse(config, compiled, asked.action, asked.target);
     if (refused) { skip(refused); continue; }
     const decided = command(compiled, asked.action, asked.target, asked.detectors);
@@ -540,7 +623,10 @@ function readAsked(v: unknown): Asked | null {
   if (typeof v.target !== "string" || !plainName(v.target) || !isTime(v.at)) return null;
   const detectors = v.detectors === undefined || v.detectors === null ? null : readDetectors(v.detectors);
   if (v.detectors !== undefined && v.detectors !== null && detectors === null) return null;
-  return { incident: v.incident, action: v.action as ActionName, target: v.target, detectors, at: v.at };
+  // Two fields a release before 0.4.0 did not write. Absent is absent; present, each must be what it says it is.
+  if (v.severity !== undefined && !(typeof v.severity === "string" && Object.hasOwn(SEVERITY, v.severity))) return null;
+  if (v.approved !== undefined && typeof v.approved !== "boolean") return null;
+  return { incident: v.incident, action: v.action as ActionName, target: v.target, detectors, at: v.at, ...(v.severity === undefined ? {} : { severity: v.severity as Severity }), ...(v.approved === undefined ? {} : { approved: v.approved }) };
 }
 
 /**
@@ -550,7 +636,8 @@ function readAsked(v: unknown): Asked | null {
  */
 export function writeState(memory: Memory, notStarted: readonly Asked[] = []): Record<string, unknown> {
   const held = new Set(notStarted.map(keyOf));
-  const asked = ({ incident, action, target, detectors, at }: Asked): Asked => ({ incident, action, target, detectors, at });
+  // What was asked and never a command. The severity and whether it was approved are kept with it, where known.
+  const asked = ({ incident, action, target, detectors, at, severity, approved }: Asked): Asked => ({ incident, action, target, detectors, at, ...(severity === undefined ? {} : { severity }), ...(approved === undefined ? {} : { approved }) });
   const done = [...memory.done].filter(([key]) => !held.has(key)).map(([key, at]) => {
     const [incident, action, target] = key.split("\n");
     return { incident, action, target, at };

@@ -83,6 +83,7 @@ matches wins. The actions Overwing can ask for are `revoke_identity`, `block_sou
 | `overwing_url` | `https://overwing.ai` | Where reports go. |
 | `dry_run` | `true` | Nothing is run. Each step is logged and reported as what would have run. |
 | `min_severity` | `critical` | `critical`, or `high` to act on high and critical incidents. |
+| `approved_min_severity` | the same as `min_severity` | From which severity an action somebody approved on the incident is acted on: `low`, `medium`, `high` or `critical`, never above `min_severity`. See "An action somebody approved". |
 | `max_actions_per_hour` | `10` | How many actions may be taken in an hour. 100 at most. |
 | `command_timeout_seconds` | `30` | How long a command may take. 300 at most. |
 | `state_file` | `overwing-responder-state.json` | The file the responder keeps its memory in. A relative path is taken from the folder of the config file. `null` keeps the memory in the process only: see the warning below. |
@@ -94,6 +95,66 @@ matches wins. The actions Overwing can ask for are `revoke_identity`, `block_sou
 
 A field the responder does not know is an error, so a misspelt one is not silently ignored.
 `node src/cli.ts check --config config.json` prints what the config amounts to.
+
+### An action somebody approved: `approved_min_severity`
+
+In your Overwing account you can say, action by action, who decides: your responder is asked at
+once, or only once somebody has approved that target on the incident (in the dashboard, or with a
+key of scope `approve`). An approved action arrives like any other, marked `"approved": true`:
+
+```json
+{ "action": "revoke_identity", "surface": null, "actors": ["arn:aws:iam::111122223333:user/svc-reports"], "detectors": ["sweep"], "reason": "...", "approved": true }
+```
+
+To the responder it is an action like any other. The same rules answer it, a target in `protect`
+is never acted on, a rule that names `detectors` answers it only if they are its own, and it counts
+against the hourly cap. The one thing an approval can change is the severity it takes:
+
+- `min_severity` is the bar for what nobody approved. It stands in for a person: with nobody
+  looking, only a severe incident is acted on.
+- `approved_min_severity` is the bar for what somebody did approve. It is the same as
+  `min_severity` unless you set it, so a responder whose config says nothing about approvals acts
+  on exactly the incidents it acted on before approvals existed.
+- Set it lower, and an approved action is acted on where an unapproved one is not. A sweep alone
+  is a `medium` incident: with `"min_severity": "critical"` and `"approved_min_severity":
+  "medium"`, nothing is done about it by itself, and the one identity that was approved is
+  disabled, if one of your rules answers it. Everything else in that webhook that nobody approved
+  is left alone.
+
+An approved action below `approved_min_severity` is not acted on, and the responder says so: it
+reports the step as `skipped` with the reason, once for that target on that incident, so whoever
+approved it can see on the incident that nothing was done and why. (Once while the responder
+runs, and only with `OVERWING_API_KEY` set: after a restart it says it again, and a report that
+did not get through is sent again at the next webhook.)
+
+A step that waits for the hourly cap is held to these bars again when its turn comes, with the
+config as it is then. Raise a bar and restart, and what was queued under the lower one is not
+run: it is reported as `skipped`, with the reason.
+
+`sample/webhook.approved.example.json` is such a webhook. Try it against your config:
+
+```
+node src/cli.ts test --config config.json --webhook sample/webhook.approved.example.json
+```
+
+With the sample config, lowering the bar is not enough to act on it: the sample's two rules
+answer what a touched decoy found (`"detectors": ["decoy_touch"]`), and this approval is of a
+sweep. The step is skipped for want of a rule until you write one that answers it.
+
+Know what an approval is before you lower this bar. The responder cannot check one: it sees a
+signed webhook that says an action was approved. In your Overwing account an approval is made by
+a person signed in, or by a key of scope `approve`, and it rests on the incident's evidence, which
+for most findings is events your own senders reported. So:
+
+- Whoever holds a key that sends events can make an incident name any identity, and a person in a
+  hurry can approve it.
+- Whoever holds both a key of scope `approve` and a key that sends events can have a responder
+  with a lowered bar act on a name of their choosing, with nobody looking.
+- Whoever holds your webhook secret could always make the responder act, by sending a webhook
+  that says `critical`. Lowering this bar gives them nothing they did not have.
+
+That makes `protect` matter more, not less: list the identities and addresses that must never be
+acted on, whoever says so.
 
 ### A rule for some detectors only: `detectors`
 
@@ -163,8 +224,9 @@ by default is `overwing-responder-state.json` in the folder of the config file.
 - The file is written before a webhook is answered and before a command starts. It is written as
   a new file and renamed over the old one, so it is never half written, and only the responder's
   user can read it (mode 0600).
-- It holds incidents, targets and times. It never holds a command: what runs is decided from the
-  config each time.
+- It holds incidents, targets and times, and for a step that waits, the incident's severity and
+  whether the action was approved. It never holds a command: what runs is decided from the config
+  each time.
 - A missing file is an empty memory. A file that cannot be read as the responder's state stops
   `serve` from starting, with a message that names the file: repair it, or move it away to start
   with an empty memory. `serve` also writes the file once as it starts, and does not start if it
@@ -193,7 +255,11 @@ each of those steps again when it runs it.
 - A step that has waited more than 24 hours is not run. It is reported as `skipped`, with that
   reason.
 - A queued step is checked again when its turn comes, against the config as it is then:
-  `protect`, the rules, `dry_run`.
+  `protect`, the rules, `dry_run`, and the severity the responder acts from (`min_severity`, or
+  `approved_min_severity` for an action that was approved). A step queued by a release before 0.4
+  does not say what its severity was, and is not held to that last one.
+- Going back to a release before 0.4 with steps still queued: that release does not hold a queued
+  step to either bar. Empty `pending` first if any of them was let in by a lowered bar.
 - At most 1,000 steps wait at one time. Past that, a step is reported as `skipped` and is not
   queued.
 - A queued step runs when its turn comes even if the incident was closed in the meantime. To
@@ -260,6 +326,9 @@ field as `name=value`. For a connector gone quiet the command above is run as:
 - Nothing runs unless Overwing asked (`response.requested`), the incident is at or above
   `min_severity`, and one of your rules matches the target in full. With no rule, nothing runs. A
   severity the responder does not know counts as the lowest.
+- An action somebody approved on the incident is held to `approved_min_severity` instead, which is
+  `min_severity` unless you set it lower. Only an action marked exactly `"approved": true` counts,
+  and it is held to every other rule here like any other action.
 - A rule that has `detectors` answers only an action whose detectors are all in its list.
 - A command is a list of arguments, run with no shell. A target can fill an argument. It cannot
   choose the program, cannot be an option (a target that starts with `-` is refused), and cannot
@@ -298,6 +367,19 @@ command's output is sent.
 
 A step that waits for the hourly cap is reported twice: as `skipped` when it is queued, and again
 when it is run or given up on.
+
+## Changes in 0.4
+
+- An action somebody approved on the incident (`"approved": true`) can be held to a lower severity
+  than the rest: `approved_min_severity`. It is the same as `min_severity` unless you set it, so
+  a config that does not set it acts on the incidents it acted on before. The next two points are
+  what does change for such a config.
+- An approved action that is below that bar is reported as `skipped`, with the reason, once for
+  the target. It used to be dropped with nothing said.
+- A step that waited for the hourly cap is held to `min_severity` (and an approved one to
+  `approved_min_severity`) as the config stands when it runs. It used to be held only to the
+  rules and the `protect` list of that moment.
+- `sample/webhook.approved.example.json` is a webhook with an approved action, for `test`.
 
 ## Changes in 0.3
 
